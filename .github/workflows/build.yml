@@ -105,8 +105,6 @@ jobs:
         working-directory: kernel
         run: |
           # 1. Header pecahan sched Linux 4.11+ -> <linux/sched.h> (kompatibel Linux 4.9)
-          #    Linux 4.9 hanya punya <linux/sched.h>; banyak header baru (signal.h, task.h, dll)
-          #    belum ada, sehingga include perlu dipetakan balik ke <linux/sched.h>.
           SCHED_HEADERS=(
             "linux/sched/signal.h"
             "linux/sched/task.h"
@@ -139,7 +137,6 @@ jobs:
                 -e 's|#include <linux/sched/stat.h>|#include <linux/sched.h>|g' \
                 -e 's|#include <linux/sched/clock.h>|#include <linux/sched.h>|g'
 
-          # Verifikasi cepat: pastikan tidak ada lagi header sched pecahan yang tersisa
           echo "=== Sisa include sched pecahan (harus kosong) ==="
           grep -rnE '#include <linux/sched/(signal|task|mm|user|debug|coredump|cputime|jobctl|rt|stat|clock)\.h>' \
             KernelSU-Next drivers/kernelsu 2>/dev/null | head -n 20 || true
@@ -240,7 +237,7 @@ jobs:
               path.write_text("".join(lines))
               print(f"Patched ({marker}): {path}")
 
-          # ------- Kompat 4.9 shims -------
+          # ------- Kompat 4.9 shims (kvmalloc, kvmalloc_array, kvzalloc, kvcalloc, kvfree) -------
           kvmalloc_shim = (
               "\n/* KSU_49_KVMALLOC_ARRAY_SHIM */\n"
               "#include <linux/version.h>\n"
@@ -248,6 +245,14 @@ jobs:
               "#include <linux/slab.h>\n"
               "#include <linux/vmalloc.h>\n"
               "#include <linux/limits.h>\n"
+              "static inline void *__ksu_49_kvmalloc(size_t size, gfp_t flags)\n"
+              "{\n"
+              "    void *ret;\n"
+              "    ret = kmalloc(size, flags | __GFP_NOWARN);\n"
+              "    if (!ret)\n"
+              "        ret = vmalloc(size);\n"
+              "    return ret;\n"
+              "}\n"
               "static inline void *__ksu_49_kvmalloc_array(size_t n, size_t size, gfp_t flags)\n"
               "{\n"
               "    void *ret;\n"
@@ -258,10 +263,41 @@ jobs:
               "        ret = vmalloc(n * size);\n"
               "    return ret;\n"
               "}\n"
+              "static inline void *__ksu_49_kvzalloc(size_t size, gfp_t flags)\n"
+              "{\n"
+              "    return __ksu_49_kvmalloc(size, flags | __GFP_ZERO);\n"
+              "}\n"
+              "static inline void *__ksu_49_kvcalloc(size_t n, size_t size, gfp_t flags)\n"
+              "{\n"
+              "    return __ksu_49_kvmalloc_array(n, size, flags | __GFP_ZERO);\n"
+              "}\n"
+              "static inline void __ksu_49_kvfree(const void *addr)\n"
+              "{\n"
+              "    if (is_vmalloc_addr(addr))\n"
+              "        vfree(addr);\n"
+              "    else\n"
+              "        kfree(addr);\n"
+              "}\n"
+              "#ifdef kvmalloc\n"
+              "#undef kvmalloc\n"
+              "#endif\n"
+              "#define kvmalloc __ksu_49_kvmalloc\n"
               "#ifdef kvmalloc_array\n"
               "#undef kvmalloc_array\n"
               "#endif\n"
               "#define kvmalloc_array __ksu_49_kvmalloc_array\n"
+              "#ifdef kvzalloc\n"
+              "#undef kvzalloc\n"
+              "#endif\n"
+              "#define kvzalloc __ksu_49_kvzalloc\n"
+              "#ifdef kvcalloc\n"
+              "#undef kvcalloc\n"
+              "#endif\n"
+              "#define kvcalloc __ksu_49_kvcalloc\n"
+              "#ifdef kvfree\n"
+              "#undef kvfree\n"
+              "#endif\n"
+              "#define kvfree __ksu_49_kvfree\n"
               "#endif\n\n"
           )
 
@@ -294,17 +330,42 @@ jobs:
               "#endif\n\n"
           )
 
-          for p in [
-              Path("drivers/kernelsu/infra/symbol_resolver.c"),
-              Path("KernelSU-Next/kernel/infra/symbol_resolver.c"),
-          ]:
-              inject_after_includes(p, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim)
+          # ------- Suntikkan shim kvmalloc* ke SEMUA .c di KSU yang memakainya -------
+          KV_CALL_RE = re.compile(
+              r"\b(kvmalloc|kvzalloc|kvcalloc|kvmalloc_array|kvfree)\s*\("
+          )
+          ksu_scan_dirs = [
+              Path("drivers/kernelsu"),
+              Path("KernelSU-Next/kernel"),
+          ]
+          scanned_files = []
+          patched_files = []
+          for base in ksu_scan_dirs:
+              if not base.exists():
+                  continue
+              for f in base.rglob("*.c"):
+                  try:
+                      content = f.read_text(errors="ignore")
+                  except Exception:
+                      continue
+                  scanned_files.append(str(f))
+                  if "KSU_49_KVMALLOC_ARRAY_SHIM" in content:
+                      continue
+                  if not KV_CALL_RE.search(content):
+                      continue
+                  inject_after_includes(f, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim)
+                  patched_files.append(str(f))
 
+          print(f"File .c KSU dipindai: {len(scanned_files)}, "
+                f"dipatch shim kvmalloc*: {len(patched_files)}")
+          for pf in patched_files:
+              print(f"  [shim] {pf}")
+
+          # poll_shim tetap disuntikkan ke uid_policy.c
           for p in [
               Path("drivers/kernelsu/policy/uid_policy.c"),
               Path("KernelSU-Next/kernel/policy/uid_policy.c"),
           ]:
-              inject_after_includes(p, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim)
               inject_after_includes(p, "KSU_49_POLL_SHIM", poll_shim)
 
           bpf_stub = (
@@ -638,7 +699,6 @@ jobs:
           p = Path("AnyKernel3/anykernel.sh")
           txt = p.read_text(errors="ignore")
 
-          # Replacements
           repls = {
               "kernel.string=": "kernel.string=Jawirprek Kernel 4.9 | KSU Next + NetHunter (akatsuki / SOV39)",
               "do.devicecheck=": "do.devicecheck=1",
@@ -651,13 +711,11 @@ jobs:
           for key, val in repls.items():
               txt = re.sub(rf"^{re.escape(key)}.*$", val, txt, flags=re.MULTILINE)
 
-          # do.modules=0 (jangan sampai ke-override template)
           if re.search(r"^do\.modules=", txt, flags=re.MULTILINE):
               txt = re.sub(r"^do\.modules=.*$", "do.modules=0", txt, flags=re.MULTILINE)
           else:
               txt = re.sub(r"^(do\.devicecheck=.*)$", r"\1\ndo.modules=0", txt, flags=re.MULTILINE)
 
-          # BLOCK + IS_SLOT_DEVICE + komentar panduan lengkap
           block_lines = [
               "# ---- Catatan penting ----",
               "# do.modules=0 sengaja dibiarkan mati karena /system di Android 13 read-only.",
@@ -680,7 +738,6 @@ jobs:
           else:
               txt = block_and_comment + "\n" + txt
 
-          # Dedup baris IS_SLOT_DEVICE (pertahankan yang pertama, buang sisanya)
           seen = False
           new_lines = []
           for line in txt.splitlines():
