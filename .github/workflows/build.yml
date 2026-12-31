@@ -13,11 +13,6 @@ on:
         required: true
         default: "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh"
         type: string
-      ksu_use_kprobes:
-        description: "Aktifkan KPROBES untuk KSU Next (matikan jika pakai manual hook)"
-        required: true
-        default: true
-        type: boolean
   push:
     branches:
       - main
@@ -115,15 +110,16 @@ jobs:
             curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
           fi
 
-      - name: Patch kompatibilitas Linux 4.9 (KSU Next & bpf_trace)
+      - name: Patch kompatibilitas Linux 4.9 & Manual Hooks KSU Next
         working-directory: kernel
         run: |
           # 1. <linux/sched/signal.h> baru ada di 4.11+
           find -L KernelSU-Next drivers/kernelsu -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null \
             | xargs -r sed -i 's|#include <linux/sched/signal.h>|#include <linux/sched.h>|g'
 
-          # 2. Patch presisi tanpa nyentuh kernel_compat.c
+          # 2. Patch kompatibilitas 4.9 + Manual Hooks
           python3 - << 'EOF'
+          import re
           from pathlib import Path
 
           kvmalloc_shim = (
@@ -216,6 +212,92 @@ jobs:
               "#define __trace_printk __ksu_noop_trace_printk\n\n"
           )
           inject_after_includes(Path("kernel/trace/bpf_trace.c"), "KSUN_FIX_TRACE_PRINTK", bpf_stub)
+
+          # --- 3. Manual Hooks untuk KernelSU-Next legacy (4.9) ---
+          def has_ksu_sym(sym: str) -> bool:
+              for base in [Path("drivers/kernelsu"), Path("KernelSU-Next/kernel")]:
+                  if base.exists():
+                      for f in base.rglob("*.c"):
+                          if sym in f.read_text(errors="ignore"):
+                              return True
+              return False
+
+          print("KSU hooks available:",
+                "reboot=", has_ksu_sym("ksu_handle_sys_reboot"),
+                "execveat=", has_ksu_sym("ksu_handle_execveat"),
+                "faccessat=", has_ksu_sym("ksu_handle_faccessat"),
+                "vfs_read=", has_ksu_sym("ksu_handle_vfs_read"),
+                "stat=", has_ksu_sym("ksu_handle_stat"))
+
+          # Helper: sisipkan deklarasi extern sebelum fungsi target & panggilan di awal/anchor fungsi
+          def patch_once(path_str: str, marker: str, extern_decl: str, pattern: str, replacement: str):
+              p = Path(path_str)
+              if not p.exists():
+                  print(f"SKIP missing: {path_str}")
+                  return
+              txt = p.read_text(errors="ignore")
+              if marker in txt:
+                  print(f"ALREADY PATCHED: {path_str}")
+                  return
+              m = re.search(pattern, txt, flags=re.MULTILINE)
+              if not m:
+                  print(f"WARN pattern not found in {path_str}")
+                  return
+              new_txt = txt[:m.start()] + replacement(m) + txt[m.end():]
+              # Tambah extern_decl setelah #include terakhir
+              lines = new_txt.splitlines(keepends=True)
+              idx = 0
+              for i, line in enumerate(lines):
+                  if line.lstrip().startswith("#include"):
+                      idx = i + 1
+              lines.insert(idx, f"\n/* {marker} */\n{extern_decl}\n")
+              p.write_text("".join(lines))
+              print(f"PATCHED manual hook: {path_str}")
+
+          # 3a. kernel/reboot.c
+          patch_once(
+              "kernel/reboot.c",
+              "KSU_HOOK_REBOOT",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n#endif",
+              r"(SYSCALL_DEFINE4\(reboot,[^{]+\{)",
+              lambda m: m.group(1) + "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
+          )
+
+          # 3b. fs/exec.c (do_execveat_common)
+          patch_once(
+              "fs/exec.c",
+              "KSU_HOOK_EXEC",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n#endif",
+              r"(static int do_execveat_common\([^)]+\)\s*\{[\s\S]*?)(\tif \(IS_ERR\(filename\)\))",
+              lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n" + m.group(2)
+          )
+
+          # 3c. fs/open.c (faccessat)
+          patch_once(
+              "fs/open.c",
+              "KSU_HOOK_OPEN",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n#endif",
+              r"(SYSCALL_DEFINE3\(faccessat,[^{]+\{[\s\S]*?)(\tif \(mode & ~S_IRWXO\))",
+              lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n" + m.group(2)
+          )
+
+          # 3d. fs/read_write.c (vfs_read)
+          patch_once(
+              "fs/read_write.c",
+              "KSU_HOOK_READ",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);\n#endif",
+              r"(ssize_t vfs_read\(struct file \*file, char __user \*buf, size_t count, loff_t \*pos\)\s*\{[\s\S]*?)(\tif \(!\(file->f_mode & FMODE_READ\)\))",
+              lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n#endif\n" + m.group(2)
+          )
+
+          # 3e. fs/stat.c (vfs_fstatat)
+          patch_once(
+              "fs/stat.c",
+              "KSU_HOOK_STAT",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n#endif",
+              r"(int vfs_fstatat\([^)]+\)\s*\{[\s\S]*?)(\tif \(\(flag & ~\(AT_SYMLINK_NOFOLLOW \| AT_NO_AUTOMOUNT \|)",
+              lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n" + m.group(2)
+          )
           EOF
 
       - name: Terapkan patch Wi-Fi injection (opsional & aman)
@@ -242,18 +324,13 @@ jobs:
 
           CFG="./scripts/config --file $DEFCONFIG_PATH"
 
-          # --- 1. KernelSU Next ---
+          # --- 1. KernelSU Next (MANUAL HOOK - stabil untuk Linux 4.9) ---
           $CFG --enable KSU
+          $CFG --enable KSU_MANUAL_HOOK
+          $CFG --disable KSU_KPROBES_HOOK
+          $CFG --disable KSU_SYSCALL_TABLE_HOOK
+          $CFG --disable KPROBE_EVENTS
           $CFG --disable BPF_EVENTS
-          if [ "${{ inputs.ksu_use_kprobes || 'true' }}" = "true" ]; then
-            $CFG --enable KPROBES
-            $CFG --enable KSU_KPROBE_HOOKS
-            $CFG --enable KRETPROBES
-            $CFG --enable HAVE_KPROBES
-            $CFG --disable KPROBE_EVENTS
-          else
-            echo "Mode manual hook dipilih: KPROBES tidak dipaksa aktif."
-          fi
 
           # --- 2. Kali NetHunter: Wireless & Packet Injection ---
           $CFG --enable MODULES
@@ -312,7 +389,7 @@ jobs:
           $CFG --disable WAKE_GESTURES
           $CFG --disable TOUCHSCREEN_SYNAPTICS_DSX_WAKEUP_GESTURE
 
-          # --- 9. Branding kernel ---
+          # --- 9. Branding kernel (set 1x saja agar tidak dobel) ---
           $CFG --set-str LOCALVERSION "$LOCALVERSION"
           $CFG --disable LOCALVERSION_AUTO
 
@@ -338,7 +415,6 @@ jobs:
             OBJCOPY=llvm-objcopy
             OBJDUMP=llvm-objdump
             STRIP=llvm-strip
-            LOCALVERSION="$LOCALVERSION"
             KBUILD_BUILD_USER="$KBUILD_BUILD_USER"
             KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST"
           )
@@ -348,7 +424,7 @@ jobs:
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Verifikasi config penting ==="
-          grep -E "CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_ATH9K_HTC=|CONFIG_MODULES=|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_BBR=|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_USB_CONFIGFS_F_HID=" out/.config || true
+          grep -E "CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_KPROBES_HOOK=|CONFIG_KSU_SYSCALL_TABLE_HOOK=|CONFIG_ATH9K_HTC=|CONFIG_LOCALVERSION=" out/.config || true
 
           echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
           if ! make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log; then
@@ -373,7 +449,6 @@ jobs:
             echo "dtbo.img tidak dihasilkan oleh tree ini, lanjut hanya dengan Image.gz-dtb."
           fi
 
-          # Sertakan modul .ko (misal ath9k_htc.ko) jika ada
           mkdir -p AnyKernel3/modules/system/lib/modules
           find kernel/out -name "*.ko" -exec cp {} AnyKernel3/modules/system/lib/modules/ \; || true
           ls -lh AnyKernel3/modules/system/lib/modules/ || true
@@ -385,8 +460,8 @@ jobs:
           sed -i 's/device.name3=.*/device.name3=H8416/' AnyKernel3/anykernel.sh
           sed -i 's/device.name4=.*/device.name4=H9436/' AnyKernel3/anykernel.sh
           sed -i 's/device.name5=.*/device.name5=H9493/' AnyKernel3/anykernel.sh
-          sed -i 's/is_slot_device=.*/is_slot_device=auto;/' AnyKernel3/anykernel.sh
-          sed -i 's|block=.*|block=boot;|' AnyKernel3/anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=auto;|' AnyKernel3/anykernel.sh
+          sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=1;|' AnyKernel3/anykernel.sh
 
           cd AnyKernel3
           zip -r9 "../${ZIP_NAME}" . -x '*.git*' 'README.md' '*placeholder'
