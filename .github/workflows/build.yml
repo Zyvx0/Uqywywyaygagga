@@ -8,10 +8,10 @@ on:
         required: true
         default: "tama_akatsuki_defconfig"
         type: string
-      ksu_source:
-        description: "URL setup.sh KernelSU Next (legacy non-GKI)"
+      ksu_ref:
+        description: "Tag/branch KernelSU Next"
         required: true
-        default: "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh"
+        default: "v3.4.0-legacy"
         type: string
   push:
     branches:
@@ -26,12 +26,14 @@ env:
   DEVICE_CODENAME: "akatsuki"
   ZIP_NAME: "Jawirprek-Kernel-akatsuki-4.9-A13-KSUNext-NH.zip"
   DEVICE_DEFCONFIG: ${{ inputs.defconfig || 'tama_akatsuki_defconfig' }}
-  KSU_SETUP_URL: ${{ inputs.ksu_source || 'https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh' }}
+  KSU_REF: ${{ inputs.ksu_ref || 'v3.4.0-legacy' }}
+  KSU_SETUP_URL: "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh"
   KERNEL_REPO: "https://github.com/LineageOS/android_kernel_sony_sdm845.git"
   KERNEL_BRANCH: "lineage-20"
   ARCH: "arm64"
   SUBARCH: "arm64"
-  LOCALVERSION: "-Jawirprek"
+  # Sengaja pakai nama lain (bukan LOCALVERSION) biar make tidak mendobelkan string
+  KERNEL_LOCALVERSION: "-Jawirprek"
   KBUILD_BUILD_USER: "Jawirprek"
   KBUILD_BUILD_HOST: "GitHub-Actions"
   TZ: "Asia/Jakarta"
@@ -101,14 +103,11 @@ jobs:
           restore-keys: |
             ccache-${{ env.DEVICE_DEFCONFIG }}-
 
-      - name: Integrasi KernelSU Next (Non-GKI 4.9 Legacy)
+      - name: Integrasi KernelSU Next (Pinned v3.4.0-legacy)
         working-directory: kernel
         run: |
-          echo "Mengintegrasikan KernelSU Next legacy dari: $KSU_SETUP_URL"
-          if ! curl -LSs "$KSU_SETUP_URL" | bash -s legacy; then
-            echo "::warning::URL utama gagal, mencoba repo resmi KernelSU-Next..."
-            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
-          fi
+          echo "Mengintegrasikan KernelSU Next ref: ${KSU_REF}"
+          curl -LSs "${KSU_SETUP_URL}" | bash -s "${KSU_REF}"
 
       - name: Patch kompatibilitas Linux 4.9 & Manual Hooks KSU Next
         working-directory: kernel
@@ -229,8 +228,7 @@ jobs:
                 "vfs_read=", has_ksu_sym("ksu_handle_vfs_read"),
                 "stat=", has_ksu_sym("ksu_handle_stat"))
 
-          # Helper: sisipkan deklarasi extern sebelum fungsi target & panggilan di awal/anchor fungsi
-          def patch_once(path_str: str, marker: str, extern_decl: str, pattern: str, replacement: str):
+          def patch_once(path_str: str, marker: str, extern_decl: str, pattern: str, replacement):
               p = Path(path_str)
               if not p.exists():
                   print(f"SKIP missing: {path_str}")
@@ -244,7 +242,6 @@ jobs:
                   print(f"WARN pattern not found in {path_str}")
                   return
               new_txt = txt[:m.start()] + replacement(m) + txt[m.end():]
-              # Tambah extern_decl setelah #include terakhir
               lines = new_txt.splitlines(keepends=True)
               idx = 0
               for i, line in enumerate(lines):
@@ -254,7 +251,6 @@ jobs:
               p.write_text("".join(lines))
               print(f"PATCHED manual hook: {path_str}")
 
-          # 3a. kernel/reboot.c
           patch_once(
               "kernel/reboot.c",
               "KSU_HOOK_REBOOT",
@@ -263,7 +259,6 @@ jobs:
               lambda m: m.group(1) + "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
           )
 
-          # 3b. fs/exec.c (do_execveat_common)
           patch_once(
               "fs/exec.c",
               "KSU_HOOK_EXEC",
@@ -272,7 +267,6 @@ jobs:
               lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n" + m.group(2)
           )
 
-          # 3c. fs/open.c (faccessat)
           patch_once(
               "fs/open.c",
               "KSU_HOOK_OPEN",
@@ -281,7 +275,6 @@ jobs:
               lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n" + m.group(2)
           )
 
-          # 3d. fs/read_write.c (vfs_read)
           patch_once(
               "fs/read_write.c",
               "KSU_HOOK_READ",
@@ -290,7 +283,6 @@ jobs:
               lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n#endif\n" + m.group(2)
           )
 
-          # 3e. fs/stat.c (vfs_fstatat)
           patch_once(
               "fs/stat.c",
               "KSU_HOOK_STAT",
@@ -389,8 +381,8 @@ jobs:
           $CFG --disable WAKE_GESTURES
           $CFG --disable TOUCHSCREEN_SYNAPTICS_DSX_WAKEUP_GESTURE
 
-          # --- 9. Branding kernel (set 1x saja agar tidak dobel) ---
-          $CFG --set-str LOCALVERSION "$LOCALVERSION"
+          # --- 9. Branding kernel (1x saja: 4.9.227-Jawirprek) ---
+          $CFG --set-str LOCALVERSION "$KERNEL_LOCALVERSION"
           $CFG --disable LOCALVERSION_AUTO
 
       - name: Compile Kernel (Image.gz-dtb & dtbo.img)
@@ -424,7 +416,7 @@ jobs:
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Verifikasi config penting ==="
-          grep -E "CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_KPROBES_HOOK=|CONFIG_KSU_SYSCALL_TABLE_HOOK=|CONFIG_ATH9K_HTC=|CONFIG_LOCALVERSION=" out/.config || true
+          grep -E "CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_KPROBES_HOOK=|CONFIG_ATH9K_HTC=|CONFIG_LOCALVERSION=" out/.config || true
 
           echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
           if ! make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log; then
@@ -434,6 +426,8 @@ jobs:
             exit 1
           fi
 
+          echo "=== UTSRelease final ==="
+          cat out/include/config/kernel.release || true
           test -f out/arch/arm64/boot/Image.gz-dtb
           ls -lh out/arch/arm64/boot/
 
