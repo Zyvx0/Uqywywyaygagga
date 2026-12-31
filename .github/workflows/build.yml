@@ -104,9 +104,45 @@ jobs:
       - name: Patch kompatibilitas Linux 4.9 & Manual Hooks KSU Next
         working-directory: kernel
         run: |
-          # 1. <linux/sched/signal.h> baru ada di 4.11+
+          # 1. Header pecahan sched Linux 4.11+ -> <linux/sched.h> (kompatibel Linux 4.9)
+          #    Linux 4.9 hanya punya <linux/sched.h>; banyak header baru (signal.h, task.h, dll)
+          #    belum ada, sehingga include perlu dipetakan balik ke <linux/sched.h>.
+          SCHED_HEADERS=(
+            "linux/sched/signal.h"
+            "linux/sched/task.h"
+            "linux/sched/mm.h"
+            "linux/sched/user.h"
+            "linux/sched/debug.h"
+            "linux/sched/coredump.h"
+            "linux/sched/cputime.h"
+            "linux/sched/jobctl.h"
+            "linux/sched/rt.h"
+            "linux/sched/stat.h"
+            "linux/sched/clock.h"
+          )
+          echo "=== Mapping header sched Linux 4.11+ -> <linux/sched.h> ==="
+          for hdr in "${SCHED_HEADERS[@]}"; do
+            hits=$(grep -rl "#include <${hdr}>" KernelSU-Next drivers/kernelsu 2>/dev/null | wc -l || true)
+            echo "  ${hdr}  ->  <linux/sched.h>  (file cocok: ${hits})"
+          done
           find -L KernelSU-Next drivers/kernelsu -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null \
-            | xargs -r sed -i 's|#include <linux/sched/signal.h>|#include <linux/sched.h>|g'
+            | xargs -r sed -i \
+                -e 's|#include <linux/sched/signal.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/task.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/mm.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/user.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/debug.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/coredump.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/cputime.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/jobctl.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/rt.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/stat.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/clock.h>|#include <linux/sched.h>|g'
+
+          # Verifikasi cepat: pastikan tidak ada lagi header sched pecahan yang tersisa
+          echo "=== Sisa include sched pecahan (harus kosong) ==="
+          grep -rnE '#include <linux/sched/(signal|task|mm|user|debug|coredump|cputime|jobctl|rt|stat|clock)\.h>' \
+            KernelSU-Next drivers/kernelsu 2>/dev/null | head -n 20 || true
 
           # 2. Patch kompatibilitas 4.9 + Manual Hooks
           python3 - << 'EOF'
