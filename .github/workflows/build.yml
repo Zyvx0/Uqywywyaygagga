@@ -115,10 +115,88 @@ jobs:
             curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
           fi
 
-          # Fix kompatibilitas Linux 4.9: <linux/sched/signal.h> baru ada di 4.11+
-          echo "Patching header linux/sched/signal.h -> linux/sched.h untuk Kernel 4.9..."
+      - name: Patch kompatibilitas Linux 4.9 (KSU Next & bpf_trace)
+        working-directory: kernel
+        run: |
+          # 1. <linux/sched/signal.h> baru ada di 4.11+
           find -L KernelSU-Next drivers/kernelsu -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null \
             | xargs -r sed -i 's|#include <linux/sched/signal.h>|#include <linux/sched.h>|g'
+
+          # 2. Backport shim kvmalloc/kvmalloc_array/kvzalloc (baru ada di 4.12+) & __trace_printk stub
+          python3 - << 'EOF'
+          from pathlib import Path
+
+          # Patch KSU files yang memakai kvmalloc_array / kvmalloc / kvzalloc
+          shim = """
+          /* KSU_49_KVMALLOC_SHIM */
+          #include <linux/version.h>
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
+          #include <linux/slab.h>
+          #include <linux/vmalloc.h>
+          #include <linux/limits.h>
+          static inline void *kvmalloc(size_t size, gfp_t flags)
+          {
+              void *ret = kmalloc(size, flags | __GFP_NOWARN);
+              if (!ret)
+                  ret = vmalloc(size);
+              return ret;
+          }
+          static inline void *kvmalloc_array(size_t n, size_t size, gfp_t flags)
+          {
+              if (size != 0 && n > SIZE_MAX / size)
+                  return NULL;
+              return kvmalloc(n * size, flags);
+          }
+          static inline void *kvzalloc(size_t size, gfp_t flags)
+          {
+              void *ret = kzalloc(size, flags | __GFP_NOWARN);
+              if (!ret)
+                  ret = vzalloc(size);
+              return ret;
+          }
+          #endif
+          """
+
+          patched_ksu = 0
+          for base in [Path("drivers/kernelsu"), Path("KernelSU-Next/kernel")]:
+              if not base.exists():
+                  continue
+              for f in base.rglob("*.c"):
+                  txt = f.read_text(errors="ignore")
+                  if "KSU_49_KVMALLOC_SHIM" in txt:
+                      continue
+                  if any(fn in txt for fn in ("kvmalloc_array(", "kvmalloc(", "kvzalloc(")):
+                      lines = txt.splitlines(keepends=True)
+                      idx = 0
+                      for i, line in enumerate(lines):
+                          if line.lstrip().startswith("#include"):
+                              idx = i + 1
+                      lines.insert(idx, shim + "\n")
+                      f.write_text("".join(lines))
+                      print(f"Patched kvmalloc shim: {f}")
+                      patched_ksu += 1
+          print(f"Total file KSU dipatch kvmalloc: {patched_ksu}")
+
+          # Patch bpf_trace.c jika __trace_printk tidak terdeklarasi
+          bpf = Path("kernel/trace/bpf_trace.c")
+          if bpf.exists():
+              txt = bpf.read_text(errors="ignore")
+              if "KSUN_FIX_TRACE_PRINTK" not in txt:
+                  stub = (
+                      "\n/* KSUN_FIX_TRACE_PRINTK */\n"
+                      "#ifndef CONFIG_TRACING\n"
+                      "static inline int __trace_printk(unsigned long ip, const char *fmt, ...) { return 0; }\n"
+                      "#endif\n"
+                  )
+                  lines = txt.splitlines(keepends=True)
+                  idx = 0
+                  for i, line in enumerate(lines):
+                      if line.lstrip().startswith("#include"):
+                          idx = i + 1
+                  lines.insert(idx, stub + "\n")
+                  bpf.write_text("".join(lines))
+                  print("Patched __trace_printk stub: kernel/trace/bpf_trace.c")
+          EOF
 
       - name: Terapkan patch Wi-Fi injection (opsional & aman)
         working-directory: kernel
@@ -146,11 +224,7 @@ jobs:
 
           # --- 1. KernelSU Next ---
           $CFG --enable KSU
-          # Pastikan TRACING aktif agar __trace_printk di kernel/trace/bpf_trace.c terdeklarasi
-          $CFG --enable FTRACE
-          $CFG --enable EVENT_TRACING
-          $CFG --enable TRACING
-
+          $CFG --disable BPF_EVENTS
           if [ "${{ inputs.ksu_use_kprobes || 'true' }}" = "true" ]; then
             $CFG --enable KPROBES
             $CFG --enable KSU_KPROBE_HOOKS
@@ -256,7 +330,7 @@ jobs:
           echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
           if ! make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log; then
             echo ""
-            echo "=== RINGKASAN ERROR (biar tidak perlu search manual) ==="
+            echo "=== RINGKASAN ERROR ==="
             grep -nE "error:|fatal error:|undefined reference" build.log | head -n 40 || true
             exit 1
           fi
