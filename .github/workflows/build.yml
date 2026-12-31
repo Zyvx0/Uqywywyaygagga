@@ -194,14 +194,12 @@ jobs:
               path.write_text("".join(lines))
               print(f"Patched ({marker}): {path}")
 
-          # Fix A: symbol_resolver.c
           for p in [
               Path("drivers/kernelsu/infra/symbol_resolver.c"),
               Path("KernelSU-Next/kernel/infra/symbol_resolver.c"),
           ]:
               inject_after_includes(p, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim)
 
-          # Fix B: uid_policy.c (kvmalloc_array + __poll_t + EPOLLIN/EPOLLRDNORM)
           for p in [
               Path("drivers/kernelsu/policy/uid_policy.c"),
               Path("KernelSU-Next/kernel/policy/uid_policy.c"),
@@ -209,7 +207,6 @@ jobs:
               inject_after_includes(p, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim)
               inject_after_includes(p, "KSU_49_POLL_SHIM", poll_shim)
 
-          # Fix C: Override __trace_printk di bpf_trace.c tanpa syarat CONFIG_TRACING
           bpf_stub = (
               "\n/* KSUN_FIX_TRACE_PRINTK */\n"
               "#ifdef __trace_printk\n"
@@ -259,6 +256,8 @@ jobs:
           fi
 
           # --- 2. Kali NetHunter: Wireless & Packet Injection ---
+          $CFG --enable MODULES
+          $CFG --enable MODULE_UNLOAD
           $CFG --enable WIRELESS
           $CFG --enable CFG80211
           $CFG --enable CFG80211_WEXT
@@ -273,7 +272,8 @@ jobs:
           $CFG --enable WLAN_VENDOR_ATHEROS
           $CFG --enable WLAN_VENDOR_RALINK
           $CFG --enable WLAN_VENDOR_REALTEK
-          $CFG --enable ATH9K_HTC
+          # ATH9K_HTC wajib module (=m) agar tidak bentrok simbol htc_* dengan qcacld-3.0
+          $CFG --module ATH9K_HTC
           $CFG --enable RT2X00
           $CFG --enable RT2800USB
           $CFG --enable RTL8187
@@ -348,13 +348,13 @@ jobs:
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Verifikasi config penting ==="
-          grep -E "CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_KPROBE_EVENTS=|CONFIG_TRACING=|CONFIG_BPF_EVENTS=|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_BBR=|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_USB_CONFIGFS_F_HID=" out/.config || true
+          grep -E "CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_ATH9K_HTC=|CONFIG_MODULES=|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_BBR=|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_USB_CONFIGFS_F_HID=" out/.config || true
 
           echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
           if ! make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log; then
             echo ""
             echo "=== RINGKASAN ERROR ==="
-            grep -nE "error:|fatal error:|undefined reference" build.log | head -n 40 || true
+            grep -nE "error:|fatal error:|undefined reference|multiple definition" build.log | head -n 40 || true
             exit 1
           fi
 
@@ -372,6 +372,11 @@ jobs:
           else
             echo "dtbo.img tidak dihasilkan oleh tree ini, lanjut hanya dengan Image.gz-dtb."
           fi
+
+          # Sertakan modul .ko (misal ath9k_htc.ko) jika ada
+          mkdir -p AnyKernel3/modules/system/lib/modules
+          find kernel/out -name "*.ko" -exec cp {} AnyKernel3/modules/system/lib/modules/ \; || true
+          ls -lh AnyKernel3/modules/system/lib/modules/ || true
 
           sed -i 's/kernel.string=.*/kernel.string=Jawirprek Kernel 4.9 | KSU Next + NetHunter (akatsuki \/ SOV39)/' AnyKernel3/anykernel.sh
           sed -i 's/do.devicecheck=.*/do.devicecheck=1/' AnyKernel3/anykernel.sh
