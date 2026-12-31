@@ -1,0 +1,292 @@
+name: Build Jawirprek Kernel (akatsuki 4.9)
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Nama file defconfig di arch/arm64/configs/"
+        required: true
+        default: "tama_akatsuki_defconfig"
+        type: string
+      ksu_source:
+        description: "Repo setup.sh KernelSU Next (official / pershoot)"
+        required: true
+        default: "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh"
+        type: string
+      ksu_use_kprobes:
+        description: "Aktifkan KPROBES untuk KSU Next (matikan jika pakai manual hook)"
+        required: true
+        default: true
+        type: boolean
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+
+env:
+  KERNEL_NAME: "Jawirprek"
+  DEVICE_CODENAME: "akatsuki"
+  ZIP_NAME: "Jawirprek-Kernel-akatsuki-4.9-A13-KSUNext-NH.zip"
+  DEVICE_DEFCONFIG: ${{ inputs.defconfig || 'tama_akatsuki_defconfig' }}
+  KSU_SETUP_URL: ${{ inputs.ksu_source || 'https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh' }}
+  ARCH: "arm64"
+  SUBARCH: "arm64"
+  LOCALVERSION: "-Jawirprek"
+  KBUILD_BUILD_USER: "Jawirprek"
+  KBUILD_BUILD_HOST: "GitHub-Actions"
+  TZ: "Asia/Jakarta"
+
+jobs:
+  build:
+    name: Compile Kernel 4.9 (SDM845 / tama)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Bersihkan ruang disk runner
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Checkout source kernel
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            git libelf-dev libncurses5-dev libssl-dev lz4 \
+            python3 rsync unzip wget zip zstd device-tree-compiler \
+            ca-certificates xz-utils
+
+      - name: Cache ZyC Clang 14
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: zyc-clang-14-${{ runner.os }}
+
+      - name: Download & Extract ZyC Clang 14 (Stabil untuk 4.9)
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p clang
+          CLANG_URL=$(curl -fsSL https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-14-link.txt | tr -d '[:space:]')
+          echo "Downloading Clang from: $CLANG_URL"
+          wget -q --show-progress "$CLANG_URL" -O clang.tar.gz
+          tar -xf clang.tar.gz -C clang
+          rm -f clang.tar.gz
+          # Ratakan struktur folder jika tarball membungkus dalam 1 subdirektori
+          if [ ! -f clang/bin/clang ]; then
+            SUBDIR=$(find clang -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            if [ -n "$SUBDIR" ] && [ -f "$SUBDIR/bin/clang" ]; then
+              mv "$SUBDIR"/* clang/
+              rmdir "$SUBDIR" || true
+            fi
+          fi
+          clang/bin/clang --version
+
+      - name: Setup CCache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.DEVICE_DEFCONFIG }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ env.DEVICE_DEFCONFIG }}-
+
+      - name: Integrasi KernelSU Next (Non-GKI 4.9 Legacy)
+        working-directory: kernel
+        run: |
+          echo "Mengintegrasikan KernelSU Next legacy dari: $KSU_SETUP_URL"
+          if ! curl -LSs "$KSU_SETUP_URL" | bash -s legacy; then
+            echo "::warning::URL utama gagal, mencoba repo resmi KernelSU-Next..."
+            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+          fi
+
+      - name: Terapkan patch Wi-Fi injection (opsional & aman)
+        working-directory: kernel
+        run: |
+          # Taruh file .patch milikmu di folder patches/ jika ingin diterapkan otomatis.
+          # Jika tidak ada atau gagal di tree 4.9, build tetap lanjut tanpa error.
+          if [ -d "patches" ] && compgen -G "patches/*.patch" > /dev/null; then
+            for p in patches/*.patch; do
+              echo "Mencoba patch: $p"
+              git apply --check "$p" && git apply "$p" || echo "::warning::Patch $p dilewati (konflik dengan tree 4.9)"
+            done
+          else
+            echo "Tidak ada file patches/*.patch, melewati tahap patch eksternal."
+          fi
+
+      - name: Suntikkan konfigurasi KSU, Kali NetHunter & Tweak Efisiensi
+        working-directory: kernel
+        run: |
+          DEFCONFIG_PATH="arch/arm64/configs/${DEVICE_DEFCONFIG}"
+          if [ ! -f "$DEFCONFIG_PATH" ]; then
+            echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_PATH"
+            ls -la arch/arm64/configs/*tama* arch/arm64/configs/*akatsuki* 2>/dev/null || true
+            exit 1
+          fi
+
+          CFG="./scripts/config --file $DEFCONFIG_PATH"
+
+          # --- 1. KernelSU Next ---
+          $CFG --enable KSU
+          if [ "${{ inputs.ksu_use_kprobes || 'true' }}" = "true" ]; then
+            $CFG --enable KPROBES
+            $CFG --enable KPROBE_EVENTS
+            $CFG --enable KSU_KPROBE_HOOKS
+            $CFG --enable KRETPROBES
+            $CFG --enable HAVE_KPROBES
+          else
+            echo "Mode manual hook dipilih: KPROBES tidak dipaksa aktif."
+          fi
+
+          # --- 2. Kali NetHunter: Wireless & Packet Injection ---
+          $CFG --enable WIRELESS
+          $CFG --enable CFG80211
+          $CFG --enable CFG80211_WEXT
+          $CFG --enable MAC80211
+          $CFG --enable MAC80211_MESH
+          $CFG --enable NL80211_TESTMODE
+          $CFG --enable MAC80211_HAS_RC
+          $CFG --enable MAC80211_RC_MINSTREL
+
+          # --- 3. Kali NetHunter: USB Wi-Fi Adapter Umum ---
+          $CFG --enable WLAN
+          $CFG --enable WLAN_VENDOR_ATHEROS
+          $CFG --enable WLAN_VENDOR_RALINK
+          $CFG --enable WLAN_VENDOR_REALTEK
+          $CFG --enable ATH9K_HTC
+          $CFG --enable RT2X00
+          $CFG --enable RT2800USB
+          $CFG --enable RTL8187
+          $CFG --enable RTL8192CU
+          $CFG --enable USB_NET_DRIVERS
+          $CFG --enable USB_NET_RNDIS_WLAN
+          $CFG --enable USB_NET_CDCETHER
+
+          # --- 4. Kali NetHunter: USB Gadget / HID / BadUSB ---
+          $CFG --enable USB_GADGET
+          $CFG --enable USB_CONFIGFS
+          $CFG --enable USB_CONFIGFS_F_HID
+          $CFG --enable USB_F_HID
+
+          # --- 5. Bluetooth & NFC (Sony / KDDI SOV39) ---
+          $CFG --enable BT
+          $CFG --enable BT_HCIBTUSB
+          $CFG --enable NFC
+
+          # --- 6. Tweak "Adem" & Efisiensi Daya (No OC) ---
+          $CFG --enable CPU_FREQ_GOV_SCHEDUTIL
+          $CFG --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+          $CFG --enable WQ_POWER_EFFICIENT_DEFAULT
+          $CFG --enable TCP_CONG_ADVANCED
+          $CFG --enable TCP_CONG_BBR
+          $CFG --enable DEFAULT_BBR
+          $CFG --set-str DEFAULT_TCP_CONG "bbr"
+
+          # --- 7. Nonaktifkan LTO (rawan error di Clang + Linux 4.9) ---
+          $CFG --disable LTO
+          $CFG --disable LTO_CLANG
+          $CFG --disable LTO_CLANG_THIN
+          $CFG --disable LTO_CLANG_FULL
+
+          # --- 8. Pastikan DT2W tidak aktif ---
+          $CFG --disable WAKE_GESTURES
+          $CFG --disable TOUCHSCREEN_SYNAPTICS_DSX_WAKEUP_GESTURE
+
+          # --- 9. Branding kernel ---
+          $CFG --set-str LOCALVERSION "$LOCALVERSION"
+          $CFG --disable LOCALVERSION_AUTO
+
+      - name: Compile Kernel (Image.gz-dtb & dtbo.img)
+        working-directory: kernel
+        run: |
+          export PATH="${GITHUB_WORKSPACE}/clang/bin:${PATH}"
+          export USE_CCACHE=1
+          export CCACHE_DIR="${HOME}/.ccache"
+          ccache -M 5G || true
+
+          # Flag aman untuk Clang 14 + Linux 4.9 ARM64
+          # Catatan: LLVM=1 LLVM_IAS=1 sengaja TIDAK dipaksa karena banyak tree 4.9
+          # masih memakai sintaks GAS lama di inline asm (arm64 / qcom driver).
+          # Jika tree kamu sudah full Clang-IAS patch, bisa tambahkan LLVM=1 LLVM_IAS=1.
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            SUBARCH=arm64
+            CC="ccache clang"
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LOCALVERSION="$LOCALVERSION"
+            KBUILD_BUILD_USER="$KBUILD_BUILD_USER"
+            KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST"
+          )
+
+          echo "=== Generate .config ==="
+          make "${MAKE_ARGS[@]}" "$DEVICE_DEFCONFIG"
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== Verifikasi config penting ==="
+          grep -E "CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_BBR=|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_USB_CONFIGFS_F_HID=" out/.config || true
+
+          echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
+
+          # Pastikan artefak utama ada
+          test -f out/arch/arm64/boot/Image.gz-dtb
+          ls -lh out/arch/arm64/boot/
+
+      - name: Bungkus dengan AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules/system/lib/modules/placeholder
+
+          # Salin hasil build
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          if [ -f kernel/out/arch/arm64/boot/dtbo.img ]; then
+            cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/
+          else
+            echo "dtbo.img tidak dihasilkan oleh tree ini, lanjut hanya dengan Image.gz-dtb."
+          fi
+
+          # Konfigurasi anykernel.sh khusus Sony Xperia XZ3 (akatsuki / SOV39)
+          sed -i 's/kernel.string=.*/kernel.string=Jawirprek Kernel 4.9 | KSU Next + NetHunter (akatsuki \/ SOV39)/' AnyKernel3/anykernel.sh
+          sed -i 's/do.devicecheck=.*/do.devicecheck=1/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=akatsuki/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name2=.*/device.name2=SOV39/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name3=.*/device.name3=H8416/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name4=.*/device.name4=H9436/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name5=.*/device.name5=H9493/' AnyKernel3/anykernel.sh
+          sed -i 's/is_slot_device=.*/is_slot_device=auto;/' AnyKernel3/anykernel.sh
+          sed -i 's|block=.*|block=boot;|' AnyKernel3/anykernel.sh
+
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" . -x '*.git*' 'README.md' '*placeholder'
+          cd ..
+          ls -lh "${ZIP_NAME}"
+
+      - name: Upload AnyKernel3 ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jawirprek-Kernel-akatsuki-4.9
+          path: ${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          retention-days: 30
