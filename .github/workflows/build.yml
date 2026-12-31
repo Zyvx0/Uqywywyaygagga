@@ -122,80 +122,71 @@ jobs:
           find -L KernelSU-Next drivers/kernelsu -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null \
             | xargs -r sed -i 's|#include <linux/sched/signal.h>|#include <linux/sched.h>|g'
 
-          # 2. Backport shim kvmalloc/kvmalloc_array/kvzalloc (baru ada di 4.12+) & __trace_printk stub
+          # 2. Patch presisi tanpa nyentuh kernel_compat.c
           python3 - << 'EOF'
           from pathlib import Path
 
-          # Patch KSU files yang memakai kvmalloc_array / kvmalloc / kvzalloc
-          shim = """
-          /* KSU_49_KVMALLOC_SHIM */
-          #include <linux/version.h>
-          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
-          #include <linux/slab.h>
-          #include <linux/vmalloc.h>
-          #include <linux/limits.h>
-          static inline void *kvmalloc(size_t size, gfp_t flags)
-          {
-              void *ret = kmalloc(size, flags | __GFP_NOWARN);
-              if (!ret)
-                  ret = vmalloc(size);
-              return ret;
-          }
-          static inline void *kvmalloc_array(size_t n, size_t size, gfp_t flags)
-          {
-              if (size != 0 && n > SIZE_MAX / size)
-                  return NULL;
-              return kvmalloc(n * size, flags);
-          }
-          static inline void *kvzalloc(size_t size, gfp_t flags)
-          {
-              void *ret = kzalloc(size, flags | __GFP_NOWARN);
-              if (!ret)
-                  ret = vzalloc(size);
-              return ret;
-          }
-          #endif
-          """
-
-          patched_ksu = 0
-          for base in [Path("drivers/kernelsu"), Path("KernelSU-Next/kernel")]:
-              if not base.exists():
-                  continue
-              for f in base.rglob("*.c"):
-                  txt = f.read_text(errors="ignore")
-                  if "KSU_49_KVMALLOC_SHIM" in txt:
-                      continue
-                  if any(fn in txt for fn in ("kvmalloc_array(", "kvmalloc(", "kvzalloc(")):
+          # Fix A: Hanya symbol_resolver.c -> shim unik __ksu_49_kvmalloc_array
+          for sym_path in [
+              Path("drivers/kernelsu/infra/symbol_resolver.c"),
+              Path("KernelSU-Next/kernel/infra/symbol_resolver.c"),
+          ]:
+              if sym_path.exists():
+                  txt = sym_path.read_text(errors="ignore")
+                  if "KSU_49_KVMALLOC_ARRAY_SHIM" not in txt:
+                      shim = (
+                          "\n/* KSU_49_KVMALLOC_ARRAY_SHIM */\n"
+                          "#include <linux/version.h>\n"
+                          "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)\n"
+                          "#include <linux/slab.h>\n"
+                          "#include <linux/vmalloc.h>\n"
+                          "#include <linux/limits.h>\n"
+                          "static inline void *__ksu_49_kvmalloc_array(size_t n, size_t size, gfp_t flags)\n"
+                          "{\n"
+                          "    void *ret;\n"
+                          "    if (size != 0 && n > SIZE_MAX / size)\n"
+                          "        return NULL;\n"
+                          "    ret = kmalloc(n * size, flags | __GFP_NOWARN);\n"
+                          "    if (!ret)\n"
+                          "        ret = vmalloc(n * size);\n"
+                          "    return ret;\n"
+                          "}\n"
+                          "#ifdef kvmalloc_array\n"
+                          "#undef kvmalloc_array\n"
+                          "#endif\n"
+                          "#define kvmalloc_array __ksu_49_kvmalloc_array\n"
+                          "#endif\n\n"
+                      )
                       lines = txt.splitlines(keepends=True)
                       idx = 0
                       for i, line in enumerate(lines):
                           if line.lstrip().startswith("#include"):
                               idx = i + 1
-                      lines.insert(idx, shim + "\n")
-                      f.write_text("".join(lines))
-                      print(f"Patched kvmalloc shim: {f}")
-                      patched_ksu += 1
-          print(f"Total file KSU dipatch kvmalloc: {patched_ksu}")
+                      lines.insert(idx, shim)
+                      sym_path.write_text("".join(lines))
+                      print(f"Patched kvmalloc_array shim: {sym_path}")
 
-          # Patch bpf_trace.c jika __trace_printk tidak terdeklarasi
+          # Fix B: Override __trace_printk di bpf_trace.c tanpa syarat CONFIG_TRACING
           bpf = Path("kernel/trace/bpf_trace.c")
           if bpf.exists():
               txt = bpf.read_text(errors="ignore")
               if "KSUN_FIX_TRACE_PRINTK" not in txt:
                   stub = (
                       "\n/* KSUN_FIX_TRACE_PRINTK */\n"
-                      "#ifndef CONFIG_TRACING\n"
-                      "static inline int __trace_printk(unsigned long ip, const char *fmt, ...) { return 0; }\n"
+                      "#ifdef __trace_printk\n"
+                      "#undef __trace_printk\n"
                       "#endif\n"
+                      "static inline int __ksu_noop_trace_printk(unsigned long ip, const char *fmt, ...) { return 0; }\n"
+                      "#define __trace_printk __ksu_noop_trace_printk\n\n"
                   )
                   lines = txt.splitlines(keepends=True)
                   idx = 0
                   for i, line in enumerate(lines):
                       if line.lstrip().startswith("#include"):
                           idx = i + 1
-                  lines.insert(idx, stub + "\n")
+                  lines.insert(idx, stub)
                   bpf.write_text("".join(lines))
-                  print("Patched __trace_printk stub: kernel/trace/bpf_trace.c")
+                  print("Patched __trace_printk override: kernel/trace/bpf_trace.c")
           EOF
 
       - name: Terapkan patch Wi-Fi injection (opsional & aman)
