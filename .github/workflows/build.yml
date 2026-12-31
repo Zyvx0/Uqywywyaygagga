@@ -143,10 +143,11 @@ jobs:
           $CFG --enable KSU
           if [ "${{ inputs.ksu_use_kprobes || 'true' }}" = "true" ]; then
             $CFG --enable KPROBES
-            $CFG --enable KPROBE_EVENTS
             $CFG --enable KSU_KPROBE_HOOKS
             $CFG --enable KRETPROBES
             $CFG --enable HAVE_KPROBES
+            # Nonaktifkan KPROBE_EVENTS untuk mencegah error __trace_printk di bpf_trace.c (4.9 + Clang 14)
+            $CFG --disable KPROBE_EVENTS
           else
             echo "Mode manual hook dipilih: KPROBES tidak dipaksa aktif."
           fi
@@ -212,6 +213,7 @@ jobs:
       - name: Compile Kernel (Image.gz-dtb & dtbo.img)
         working-directory: kernel
         run: |
+          set -o pipefail
           export PATH="${GITHUB_WORKSPACE}/clang/bin:${PATH}"
           export USE_CCACHE=1
           export CCACHE_DIR="${HOME}/.ccache"
@@ -240,10 +242,15 @@ jobs:
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Verifikasi config penting ==="
-          grep -E "CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_BBR=|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_USB_CONFIGFS_F_HID=" out/.config || true
+          grep -E "CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_KPROBE_EVENTS=|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_BBR=|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_USB_CONFIGFS_F_HID=" out/.config || true
 
           echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
-          make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
+          if ! make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log; then
+            echo ""
+            echo "=== RINGKASAN ERROR (biar tidak perlu search manual) ==="
+            grep -nE "error:|fatal error:|undefined reference" build.log | head -n 40 || true
+            exit 1
+          fi
 
           test -f out/arch/arm64/boot/Image.gz-dtb
           ls -lh out/arch/arm64/boot/
