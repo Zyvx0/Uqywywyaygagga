@@ -126,67 +126,99 @@ jobs:
           python3 - << 'EOF'
           from pathlib import Path
 
-          # Fix A: Hanya symbol_resolver.c -> shim unik __ksu_49_kvmalloc_array
-          for sym_path in [
+          kvmalloc_shim = (
+              "\n/* KSU_49_KVMALLOC_ARRAY_SHIM */\n"
+              "#include <linux/version.h>\n"
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)\n"
+              "#include <linux/slab.h>\n"
+              "#include <linux/vmalloc.h>\n"
+              "#include <linux/limits.h>\n"
+              "static inline void *__ksu_49_kvmalloc_array(size_t n, size_t size, gfp_t flags)\n"
+              "{\n"
+              "    void *ret;\n"
+              "    if (size != 0 && n > SIZE_MAX / size)\n"
+              "        return NULL;\n"
+              "    ret = kmalloc(n * size, flags | __GFP_NOWARN);\n"
+              "    if (!ret)\n"
+              "        ret = vmalloc(n * size);\n"
+              "    return ret;\n"
+              "}\n"
+              "#ifdef kvmalloc_array\n"
+              "#undef kvmalloc_array\n"
+              "#endif\n"
+              "#define kvmalloc_array __ksu_49_kvmalloc_array\n"
+              "#endif\n\n"
+          )
+
+          poll_shim = (
+              "\n/* KSU_49_POLL_SHIM */\n"
+              "#include <linux/version.h>\n"
+              "#include <linux/poll.h>\n"
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)\n"
+              "#ifndef __poll_t\n"
+              "typedef unsigned int __poll_t;\n"
+              "#endif\n"
+              "#ifndef EPOLLIN\n"
+              "#define EPOLLIN POLLIN\n"
+              "#endif\n"
+              "#ifndef EPOLLRDNORM\n"
+              "#define EPOLLRDNORM POLLRDNORM\n"
+              "#endif\n"
+              "#ifndef EPOLLOUT\n"
+              "#define EPOLLOUT POLLOUT\n"
+              "#endif\n"
+              "#ifndef EPOLLWRNORM\n"
+              "#define EPOLLWRNORM POLLWRNORM\n"
+              "#endif\n"
+              "#ifndef EPOLLERR\n"
+              "#define EPOLLERR POLLERR\n"
+              "#endif\n"
+              "#ifndef EPOLLHUP\n"
+              "#define EPOLLHUP POLLHUP\n"
+              "#endif\n"
+              "#endif\n\n"
+          )
+
+          def inject_after_includes(path: Path, marker: str, code: str):
+              if not path.exists():
+                  return
+              txt = path.read_text(errors="ignore")
+              if marker in txt:
+                  return
+              lines = txt.splitlines(keepends=True)
+              idx = 0
+              for i, line in enumerate(lines):
+                  if line.lstrip().startswith("#include"):
+                      idx = i + 1
+              lines.insert(idx, code)
+              path.write_text("".join(lines))
+              print(f"Patched ({marker}): {path}")
+
+          # Fix A: symbol_resolver.c
+          for p in [
               Path("drivers/kernelsu/infra/symbol_resolver.c"),
               Path("KernelSU-Next/kernel/infra/symbol_resolver.c"),
           ]:
-              if sym_path.exists():
-                  txt = sym_path.read_text(errors="ignore")
-                  if "KSU_49_KVMALLOC_ARRAY_SHIM" not in txt:
-                      shim = (
-                          "\n/* KSU_49_KVMALLOC_ARRAY_SHIM */\n"
-                          "#include <linux/version.h>\n"
-                          "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)\n"
-                          "#include <linux/slab.h>\n"
-                          "#include <linux/vmalloc.h>\n"
-                          "#include <linux/limits.h>\n"
-                          "static inline void *__ksu_49_kvmalloc_array(size_t n, size_t size, gfp_t flags)\n"
-                          "{\n"
-                          "    void *ret;\n"
-                          "    if (size != 0 && n > SIZE_MAX / size)\n"
-                          "        return NULL;\n"
-                          "    ret = kmalloc(n * size, flags | __GFP_NOWARN);\n"
-                          "    if (!ret)\n"
-                          "        ret = vmalloc(n * size);\n"
-                          "    return ret;\n"
-                          "}\n"
-                          "#ifdef kvmalloc_array\n"
-                          "#undef kvmalloc_array\n"
-                          "#endif\n"
-                          "#define kvmalloc_array __ksu_49_kvmalloc_array\n"
-                          "#endif\n\n"
-                      )
-                      lines = txt.splitlines(keepends=True)
-                      idx = 0
-                      for i, line in enumerate(lines):
-                          if line.lstrip().startswith("#include"):
-                              idx = i + 1
-                      lines.insert(idx, shim)
-                      sym_path.write_text("".join(lines))
-                      print(f"Patched kvmalloc_array shim: {sym_path}")
+              inject_after_includes(p, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim)
 
-          # Fix B: Override __trace_printk di bpf_trace.c tanpa syarat CONFIG_TRACING
-          bpf = Path("kernel/trace/bpf_trace.c")
-          if bpf.exists():
-              txt = bpf.read_text(errors="ignore")
-              if "KSUN_FIX_TRACE_PRINTK" not in txt:
-                  stub = (
-                      "\n/* KSUN_FIX_TRACE_PRINTK */\n"
-                      "#ifdef __trace_printk\n"
-                      "#undef __trace_printk\n"
-                      "#endif\n"
-                      "static inline int __ksu_noop_trace_printk(unsigned long ip, const char *fmt, ...) { return 0; }\n"
-                      "#define __trace_printk __ksu_noop_trace_printk\n\n"
-                  )
-                  lines = txt.splitlines(keepends=True)
-                  idx = 0
-                  for i, line in enumerate(lines):
-                      if line.lstrip().startswith("#include"):
-                          idx = i + 1
-                  lines.insert(idx, stub)
-                  bpf.write_text("".join(lines))
-                  print("Patched __trace_printk override: kernel/trace/bpf_trace.c")
+          # Fix B: uid_policy.c (kvmalloc_array + __poll_t + EPOLLIN/EPOLLRDNORM)
+          for p in [
+              Path("drivers/kernelsu/policy/uid_policy.c"),
+              Path("KernelSU-Next/kernel/policy/uid_policy.c"),
+          ]:
+              inject_after_includes(p, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim)
+              inject_after_includes(p, "KSU_49_POLL_SHIM", poll_shim)
+
+          # Fix C: Override __trace_printk di bpf_trace.c tanpa syarat CONFIG_TRACING
+          bpf_stub = (
+              "\n/* KSUN_FIX_TRACE_PRINTK */\n"
+              "#ifdef __trace_printk\n"
+              "#undef __trace_printk\n"
+              "#endif\n"
+              "static inline int __ksu_noop_trace_printk(unsigned long ip, const char *fmt, ...) { return 0; }\n"
+              "#define __trace_printk __ksu_noop_trace_printk\n\n"
+          )
+          inject_after_includes(Path("kernel/trace/bpf_trace.c"), "KSUN_FIX_TRACE_PRINTK", bpf_stub)
           EOF
 
       - name: Terapkan patch Wi-Fi injection (opsional & aman)
