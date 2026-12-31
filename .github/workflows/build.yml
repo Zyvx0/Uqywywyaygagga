@@ -9,7 +9,7 @@ on:
         default: "tama_akatsuki_defconfig"
         type: string
       ksu_source:
-        description: "Repo setup.sh KernelSU Next (official / pershoot)"
+        description: "URL setup.sh KernelSU Next (legacy non-GKI)"
         required: true
         default: "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh"
         type: string
@@ -32,6 +32,8 @@ env:
   ZIP_NAME: "Jawirprek-Kernel-akatsuki-4.9-A13-KSUNext-NH.zip"
   DEVICE_DEFCONFIG: ${{ inputs.defconfig || 'tama_akatsuki_defconfig' }}
   KSU_SETUP_URL: ${{ inputs.ksu_source || 'https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh' }}
+  KERNEL_REPO: "https://github.com/LineageOS/android_kernel_sony_sdm845.git"
+  KERNEL_BRANCH: "lineage-20"
   ARCH: "arm64"
   SUBARCH: "arm64"
   LOCALVERSION: "-Jawirprek"
@@ -52,14 +54,14 @@ jobs:
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
           sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo docker system prune -af || true
           df -h
 
-      - name: Checkout source kernel
-        uses: actions/checkout@v4
-        with:
-          path: kernel
-          fetch-depth: 1
+      - name: Checkout source kernel (LineageOS 20 - sdm845)
+        run: |
+          rm -rf kernel
+          git clone --depth=1 -b "${KERNEL_BRANCH}" "${KERNEL_REPO}" kernel
+          test -d kernel/drivers
+          echo "Kernel source berhasil di-clone."
 
       - name: Install build dependencies
         run: |
@@ -87,7 +89,6 @@ jobs:
           wget -q --show-progress "$CLANG_URL" -O clang.tar.gz
           tar -xf clang.tar.gz -C clang
           rm -f clang.tar.gz
-          # Ratakan struktur folder jika tarball membungkus dalam 1 subdirektori
           if [ ! -f clang/bin/clang ]; then
             SUBDIR=$(find clang -mindepth 1 -maxdepth 1 -type d | head -n 1)
             if [ -n "$SUBDIR" ] && [ -f "$SUBDIR/bin/clang" ]; then
@@ -117,8 +118,6 @@ jobs:
       - name: Terapkan patch Wi-Fi injection (opsional & aman)
         working-directory: kernel
         run: |
-          # Taruh file .patch milikmu di folder patches/ jika ingin diterapkan otomatis.
-          # Jika tidak ada atau gagal di tree 4.9, build tetap lanjut tanpa error.
           if [ -d "patches" ] && compgen -G "patches/*.patch" > /dev/null; then
             for p in patches/*.patch; do
               echo "Mencoba patch: $p"
@@ -218,10 +217,6 @@ jobs:
           export CCACHE_DIR="${HOME}/.ccache"
           ccache -M 5G || true
 
-          # Flag aman untuk Clang 14 + Linux 4.9 ARM64
-          # Catatan: LLVM=1 LLVM_IAS=1 sengaja TIDAK dipaksa karena banyak tree 4.9
-          # masih memakai sintaks GAS lama di inline asm (arm64 / qcom driver).
-          # Jika tree kamu sudah full Clang-IAS patch, bisa tambahkan LLVM=1 LLVM_IAS=1.
           MAKE_ARGS=(
             O=out
             ARCH=arm64
@@ -250,7 +245,6 @@ jobs:
           echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
           make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
 
-          # Pastikan artefak utama ada
           test -f out/arch/arm64/boot/Image.gz-dtb
           ls -lh out/arch/arm64/boot/
 
@@ -259,7 +253,6 @@ jobs:
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules/system/lib/modules/placeholder
 
-          # Salin hasil build
           cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
           if [ -f kernel/out/arch/arm64/boot/dtbo.img ]; then
             cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/
@@ -267,7 +260,6 @@ jobs:
             echo "dtbo.img tidak dihasilkan oleh tree ini, lanjut hanya dengan Image.gz-dtb."
           fi
 
-          # Konfigurasi anykernel.sh khusus Sony Xperia XZ3 (akatsuki / SOV39)
           sed -i 's/kernel.string=.*/kernel.string=Jawirprek Kernel 4.9 | KSU Next + NetHunter (akatsuki \/ SOV39)/' AnyKernel3/anykernel.sh
           sed -i 's/do.devicecheck=.*/do.devicecheck=1/' AnyKernel3/anykernel.sh
           sed -i 's/device.name1=.*/device.name1=akatsuki/' AnyKernel3/anykernel.sh
