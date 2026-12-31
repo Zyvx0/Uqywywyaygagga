@@ -104,27 +104,45 @@ jobs:
       - name: Patch kompatibilitas Linux 4.9 & Manual Hooks KSU Next
         working-directory: kernel
         run: |
-          # 1. Header pecahan sched Linux 4.11+ -> <linux/sched.h> (kompatibel Linux 4.9)
-          SCHED_HEADERS=(
-            "linux/sched/signal.h"
-            "linux/sched/task.h"
-            "linux/sched/mm.h"
-            "linux/sched/user.h"
-            "linux/sched/debug.h"
-            "linux/sched/coredump.h"
-            "linux/sched/cputime.h"
-            "linux/sched/jobctl.h"
-            "linux/sched/rt.h"
-            "linux/sched/stat.h"
-            "linux/sched/clock.h"
-          )
-          echo "=== Mapping header sched Linux 4.11+ -> <linux/sched.h> ==="
-          for hdr in "${SCHED_HEADERS[@]}"; do
-            hits=$(grep -rl "#include <${hdr}>" KernelSU-Next drivers/kernelsu 2>/dev/null | wc -l || true)
-            echo "  ${hdr}  ->  <linux/sched.h>  (file cocok: ${hits})"
+          # ============================================================
+          # AUDIT + MAPPING HEADER LINUX 4.11+ -> HEADER 4.9
+          # ============================================================
+          echo "=== AUDIT header Linux 4.11+ di source KSU ==="
+          for hdr in linux/compiler_types.h linux/compiler_attributes.h \
+                     linux/bits.h linux/umh.h linux/overflow.h \
+                     linux/nospec.h linux/set_memory.h linux/refcount.h; do
+            cnt=$(grep -rl "#include <${hdr}>" KernelSU-Next drivers/kernelsu 2>/dev/null | wc -l || true)
+            case "$hdr" in
+              linux/overflow.h|linux/nospec.h|linux/set_memory.h|linux/refcount.h)
+                tag="[WARN - tidak ada auto-map]" ;;
+              *)
+                tag="[auto-map]" ;;
+            esac
+            echo "  ${hdr}: ${cnt} file ${tag}"
           done
+          echo ""
+          echo "=== AUDIT header sched/*.h Linux 4.11+ ==="
+          for hdr in linux/sched/signal.h linux/sched/task.h linux/sched/mm.h \
+                     linux/sched/user.h linux/sched/debug.h linux/sched/coredump.h \
+                     linux/sched/cputime.h linux/sched/jobctl.h linux/sched/rt.h \
+                     linux/sched/stat.h linux/sched/clock.h linux/sched/task_stack.h \
+                     linux/sched/deadline.h linux/sched/sysctl.h linux/sched/nohz.h \
+                     linux/sched/loadavg.h linux/sched/isolation.h linux/sched/hotplug.h \
+                     linux/sched/idle.h linux/sched/cpufreq.h linux/sched/topology.h \
+                     linux/sched/pelt.h; do
+            cnt=$(grep -rl "#include <${hdr}>" KernelSU-Next drivers/kernelsu 2>/dev/null | wc -l || true)
+            echo "  ${hdr}: ${cnt} file"
+          done
+
+          # ============================================================
+          # APPLY semua mapping sekaligus (idempoten karena pakai sed -i)
+          # ============================================================
           find -L KernelSU-Next drivers/kernelsu -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null \
             | xargs -r sed -i \
+                -e 's|#include <linux/compiler_types.h>|#include <linux/compiler.h>|g' \
+                -e 's|#include <linux/compiler_attributes.h>|#include <linux/compiler.h>|g' \
+                -e 's|#include <linux/bits.h>|#include <linux/bitops.h>|g' \
+                -e 's|#include <linux/umh.h>|#include <linux/kmod.h>|g' \
                 -e 's|#include <linux/sched/signal.h>|#include <linux/sched.h>|g' \
                 -e 's|#include <linux/sched/task.h>|#include <linux/sched.h>|g' \
                 -e 's|#include <linux/sched/mm.h>|#include <linux/sched.h>|g' \
@@ -135,13 +153,51 @@ jobs:
                 -e 's|#include <linux/sched/jobctl.h>|#include <linux/sched.h>|g' \
                 -e 's|#include <linux/sched/rt.h>|#include <linux/sched.h>|g' \
                 -e 's|#include <linux/sched/stat.h>|#include <linux/sched.h>|g' \
-                -e 's|#include <linux/sched/clock.h>|#include <linux/sched.h>|g'
+                -e 's|#include <linux/sched/clock.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/task_stack.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/deadline.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/sysctl.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/nohz.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/loadavg.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/isolation.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/hotplug.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/idle.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/cpufreq.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/topology.h>|#include <linux/sched.h>|g' \
+                -e 's|#include <linux/sched/pelt.h>|#include <linux/sched.h>|g'
 
-          echo "=== Sisa include sched pecahan (harus kosong) ==="
-          grep -rnE '#include <linux/sched/(signal|task|mm|user|debug|coredump|cputime|jobctl|rt|stat|clock)\.h>' \
+          echo ""
+          echo "=== Sisa include bermasalah (harus kosong semua) ==="
+          grep -rnE '#include <linux/(compiler_types|compiler_attributes|bits|umh|sched/(signal|task|mm|user|debug|coredump|cputime|jobctl|rt|stat|clock|task_stack|deadline|sysctl|nohz|loadavg|isolation|hotplug|idle|cpufreq|topology|pelt))\.h>' \
+            KernelSU-Next drivers/kernelsu 2>/dev/null | head -n 20 || true
+          echo "=== Include yang MASIH perlu shim manual (jika ada) ==="
+          grep -rnE '#include <linux/(overflow|nospec|set_memory|refcount)\.h>' \
             KernelSU-Next drivers/kernelsu 2>/dev/null | head -n 20 || true
 
-          # 2. Patch kompatibilitas 4.9 + Manual Hooks
+          # ============================================================
+          # Cek struktur drivers/kernelsu (symlink vs copy) + Makefile
+          # ============================================================
+          echo ""
+          echo "=== Cek struktur drivers/kernelsu ==="
+          if [ -L drivers/kernelsu ]; then
+            echo "drivers/kernelsu adalah SYMLINK -> $(readlink -f drivers/kernelsu)"
+          elif [ -d drivers/kernelsu ]; then
+            echo "drivers/kernelsu adalah DIRECTORY (copy)"
+          else
+            echo "::warning::drivers/kernelsu tidak ditemukan"
+          fi
+          if [ -f drivers/kernelsu/Makefile ]; then
+            echo "--- drivers/kernelsu/Makefile (top 25 baris) ---"
+            head -n 25 drivers/kernelsu/Makefile || true
+          fi
+          if [ -f drivers/kernelsu/Kbuild ]; then
+            echo "--- drivers/kernelsu/Kbuild (top 25 baris) ---"
+            head -n 25 drivers/kernelsu/Kbuild || true
+          fi
+
+          # ============================================================
+          # Patch kompatibilitas 4.9 (shims) + Manual Hooks KSU Next
+          # ============================================================
           python3 - << 'EOF'
           import re
           import sys
