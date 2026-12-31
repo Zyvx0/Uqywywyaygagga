@@ -386,6 +386,27 @@ jobs:
               "#endif\n\n"
           )
 
+          # ------- NEW: strscpy_pad shim (Linux 4.19+) -------
+          strscpy_pad_shim = (
+              "\n/* KSU_49_STRSCPY_PAD_SHIM */\n"
+              "#include <linux/version.h>\n"
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)\n"
+              "#include <linux/string.h>\n"
+              "static inline ssize_t __ksu_49_strscpy_pad(char *dest, const char *src, size_t count)\n"
+              "{\n"
+              "    ssize_t written = strscpy(dest, src, count);\n"
+              "    if (count == 0 || written < 0 || (size_t)written >= count - 1)\n"
+              "        return written;\n"
+              "    memset(dest + written + 1, 0, count - written - 1);\n"
+              "    return written;\n"
+              "}\n"
+              "#ifdef strscpy_pad\n"
+              "#undef strscpy_pad\n"
+              "#endif\n"
+              "#define strscpy_pad __ksu_49_strscpy_pad\n"
+              "#endif\n\n"
+          )
+
           # ------- Suntikkan shim kvmalloc* ke SEMUA .c di KSU yang memakainya -------
           KV_CALL_RE = re.compile(
               r"\b(kvmalloc|kvzalloc|kvcalloc|kvmalloc_array|kvfree)\s*\("
@@ -416,6 +437,55 @@ jobs:
                 f"dipatch shim kvmalloc*: {len(patched_files)}")
           for pf in patched_files:
               print(f"  [shim] {pf}")
+
+          # ------- NEW: suntikkan strscpy_pad shim ke .c yang memakainya -------
+          STRSCPY_PAD_RE = re.compile(r"\bstrscpy_pad\s*\(")
+          strscpy_pad_patched = []
+          for base in ksu_scan_dirs:
+              if not base.exists():
+                  continue
+              for f in base.rglob("*.c"):
+                  try:
+                      content = f.read_text(errors="ignore")
+                  except Exception:
+                      continue
+                  if "KSU_49_STRSCPY_PAD_SHIM" in content:
+                      continue
+                  if not STRSCPY_PAD_RE.search(content):
+                      continue
+                  inject_after_includes(f, "KSU_49_STRSCPY_PAD_SHIM", strscpy_pad_shim)
+                  strscpy_pad_patched.append(str(f))
+          print(f"strscpy_pad shim dipatch ke {len(strscpy_pad_patched)} file:")
+          for pf in strscpy_pad_patched:
+              print(f"  [strscpy_pad] {pf}")
+
+          # ------- NEW: fix kernel_write pointer cast (Linux 4.9) -------
+          # Linux 4.9: kernel_write(struct file*, const char *, size_t, loff_t*)
+          # KSU-Next kirim kernel pointer (u32 *, struct app_profile *) -> cast ke const char *
+          KERNEL_WRITE_RE = re.compile(r"\bkernel_write\s*\(\s*([^,]+?)\s*,\s*&")
+          kw_patched = []
+          for base in ksu_scan_dirs:
+              if not base.exists():
+                  continue
+              for f in base.rglob("*.c"):
+                  try:
+                      content = f.read_text(errors="ignore")
+                  except Exception:
+                      continue
+                  if "kernel_write" not in content:
+                      continue
+                  if "__ksu_kw_cast_applied__" in content:
+                      continue
+                  new_content = KERNEL_WRITE_RE.sub(
+                      r"kernel_write(\1, (const char *)&", content
+                  )
+                  if new_content != content:
+                      new_content = "/* __ksu_kw_cast_applied__ */\n" + new_content
+                      f.write_text(new_content)
+                      kw_patched.append(str(f))
+          print(f"kernel_write cast dipatch ke {len(kw_patched)} file:")
+          for pf in kw_patched:
+              print(f"  [kernel_write] {pf}")
 
           # poll_shim tetap disuntikkan ke uid_policy.c
           for p in [
