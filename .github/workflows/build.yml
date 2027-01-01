@@ -9,9 +9,9 @@ on:
         default: "tama_akatsuki_defconfig"
         type: string
       ksu_ref:
-        description: "Tag/branch BakaSU"
+        description: "Tag / branch / SHA BakaSU"
         required: false
-        default: "v4.2.0-rc3"
+        default: "v1.0.0"
         type: string
 
 env:
@@ -19,7 +19,7 @@ env:
   DEVICE_CODENAME: "akatsuki"
   ZIP_NAME: "Jawirprek-Kernel-akatsuki-4.9-A13-BakaSU-NH.zip"
   DEVICE_DEFCONFIG: ${{ inputs.defconfig || 'tama_akatsuki_defconfig' }}
-  KSU_REF: ${{ inputs.ksu_ref || 'v4.2.0-rc3' }}
+  KSU_REF: ${{ inputs.ksu_ref || 'v1.0.0' }}
   BAKASU_URL: "https://github.com/Baka-SU/BakaSU.git"
   KERNEL_REPO: "https://github.com/LineageOS/android_kernel_sony_sdm845.git"
   KERNEL_BRANCH: "lineage-20"
@@ -33,6 +33,7 @@ env:
 jobs:
   build:
     name: Compile Kernel 4.9 (SDM845 / tama)
+    # Dipin: ubuntu-latest sekarang 26.04, terlalu baru untuk host tools kernel 4.9
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
@@ -58,10 +59,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache cpio curl flex \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            git libelf-dev libncurses-dev libssl-dev lz4 \
+            git kmod libelf-dev libncurses-dev libssl-dev lz4 \
             python3 rsync unzip wget zip zstd device-tree-compiler \
             ca-certificates xz-utils
 
+      # ==== FIX OpenSSL 3.0 deprecation warnings (kernel 4.9 host tools) ====
       - name: Patch OpenSSL 3.0 deprecation warnings (extract-cert.c & sign-file.c)
         working-directory: kernel
         run: |
@@ -76,7 +78,8 @@ jobs:
           MARKER = "OpenSSL 3.0 deprecates the ENGINE API"
 
           targets = [
-              Path("certs/extract-cert.c"),
+              Path("scripts/extract-cert.c"),  # lokasi di kernel 4.9
+              Path("certs/extract-cert.c"),    # lokasi di kernel yang lebih baru
               Path("scripts/sign-file.c"),
           ]
 
@@ -84,7 +87,7 @@ jobs:
               if not p.exists():
                   print(f"  SKIP (tidak ada): {p}")
                   continue
-              txt = p.read_text(errors="ignore")
+              txt = p.read_text(errors="surrogateescape")
               if MARKER in txt:
                   print(f"  ALREADY PATCHED: {p}")
                   continue
@@ -101,16 +104,16 @@ jobs:
               if insert_at == -1:
                   insert_at = 0
               lines.insert(insert_at, PRAGMA)
-              p.write_text("".join(lines))
+              p.write_text("".join(lines), errors="surrogateescape")
               print(f"  PATCHED: {p}")
           PY
 
           echo "=== Verifikasi pragma terpasang ==="
-          grep -n "Wdeprecated-declarations" certs/extract-cert.c scripts/sign-file.c || true
+          grep -n "Wdeprecated-declarations" scripts/extract-cert.c scripts/sign-file.c || true
 
       - name: Cache ZyC Clang 14
         id: cache-clang
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: clang
           key: zyc-clang-14-${{ runner.os }}
@@ -118,10 +121,15 @@ jobs:
       - name: Download & Extract ZyC Clang 14 (Stabil untuk 4.9)
         if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
+          set -o pipefail
           mkdir -p clang
           CLANG_URL=$(curl -fsSL https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-14-link.txt | tr -d '[:space:]')
+          if [ -z "$CLANG_URL" ]; then
+            echo "::error::Link ZyC Clang 14 kosong"
+            exit 1
+          fi
           echo "Downloading Clang from: $CLANG_URL"
-          wget -q --show-progress "$CLANG_URL" -O clang.tar.gz
+          wget -q "$CLANG_URL" -O clang.tar.gz
           tar -xf clang.tar.gz -C clang
           rm -f clang.tar.gz
           if [ ! -f clang/bin/clang ]; then
@@ -131,10 +139,14 @@ jobs:
               rmdir "$SUBDIR" || true
             fi
           fi
+
+      # Dijalankan juga saat cache hit, supaya toolchain rusak ketahuan di awal
+      - name: Cek toolchain Clang
+        run: |
           clang/bin/clang --version
 
       - name: Setup CCache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.ccache
           key: ccache-${{ env.DEVICE_DEFCONFIG }}-${{ github.sha }}
@@ -147,32 +159,31 @@ jobs:
           echo "=== Bersihkan sisa integrasi lama ==="
           rm -rf BakaSU KernelSU KernelSU-Next ReSukiSU drivers/kernelsu
 
-          # ---- Auto-detect default branch jika KSU_REF kosong ----
-          REF="$KSU_REF"
-          if [ -z "$REF" ]; then
-            REF=$(git ls-remote --symref "$BAKASU_URL" HEAD 2>/dev/null \
-                    | awk '/^ref:/ {print $2}' \
-                    | sed 's|refs/heads/||' || true)
-            REF="${REF:-main}"
-            echo "Auto-detect branch default BakaSU: $REF"
-          fi
-          echo "Ref BakaSU yang dipakai: $REF"
+          echo "Ref BakaSU yang dipakai: $KSU_REF"
 
-          # ---- Clone penuh (bukan --depth=1) agar histori git untuk versi driver akurat ----
+          # ---- Clone penuh (bukan --depth=1): versi driver dihitung dari histori git ----
           git clone "$BAKASU_URL" BakaSU
-          git -C BakaSU checkout "$REF" || { echo "::error::Ref $REF tidak ada di BakaSU"; git -C BakaSU branch -a; exit 1; }
+          git -C BakaSU -c advice.detachedHead=false checkout "$KSU_REF" || {
+            echo "::error::Ref $KSU_REF tidak ada di BakaSU. Tag dan branch yang tersedia:"
+            git -C BakaSU tag -l
+            git -C BakaSU branch -r
+            exit 1
+          }
           git -C BakaSU submodule update --init --recursive || true
           git -C BakaSU log -1 --oneline
 
-          # ---- Verifikasi kernel/Kconfig ada ----
-          if [ ! -f BakaSU/kernel/Kconfig ]; then
-            echo "::error::BakaSU/kernel/Kconfig tidak ditemukan. Struktur BakaSU:"
-            find BakaSU -maxdepth 3 -type d | head -n 40
-            exit 1
-          fi
+          # ---- Verifikasi struktur BakaSU ----
+          for f in BakaSU/kernel/Kconfig BakaSU/kernel/Kbuild; do
+            if [ ! -f "$f" ]; then
+              echo "::error::$f tidak ditemukan. Struktur BakaSU:"
+              find BakaSU -maxdepth 3 -type d | head -n 40
+              exit 1
+            fi
+          done
 
           # ---- Symlink drivers/kernelsu -> ../BakaSU/kernel ----
           ln -s ../BakaSU/kernel drivers/kernelsu
+          test -f drivers/kernelsu/Kconfig
           echo "Symlink drivers/kernelsu -> $(readlink drivers/kernelsu)"
 
           # ---- Tambah entry Makefile ----
@@ -198,9 +209,6 @@ jobs:
               p.write_text(text, errors="surrogateescape")
           PY
 
-          echo "=== Isi drivers/kernelsu/Kconfig ==="
-          cat drivers/kernelsu/Kconfig
-
       - name: Manual hooks BakaSU (Linux 4.9)
         working-directory: kernel
         run: |
@@ -211,6 +219,63 @@ jobs:
           G = "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
           E = "#endif\n"
           def block(s): return G + s + E
+
+          # Signature yang diharapkan: nama -> (tipe balik, parameter)
+          HOOKS = {
+              "ksu_handle_sys_reboot": ("int",
+                  "int magic1, int magic2, unsigned int cmd, void __user **arg"),
+              "ksu_handle_execveat": ("int",
+                  "int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags"),
+              "ksu_handle_post_execveat": ("int",
+                  "int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval"),
+              "ksu_handle_faccessat": ("int",
+                  "int *dfd, const char __user **filename_user, int *mode, int *flags"),
+              "ksu_handle_stat": ("int",
+                  "int *dfd, const char __user **filename_user, int *flags"),
+              "ksu_handle_newfstat_ret": ("void",
+                  "unsigned int *fd, struct stat __user **statbuf_ptr"),
+              "ksu_handle_fstat64_ret": ("void",
+                  "unsigned long *fd, struct stat64 __user **statbuf_ptr"),
+          }
+          OPTIONAL = {"ksu_handle_post_execveat"}
+
+          def types(params):
+              # Buang nama parameter dan spasi, sisakan tipenya saja
+              return [re.sub(r"\s+", "", re.sub(r"\b\w+\s*$", "", p.strip()))
+                      for p in params.split(",")]
+
+          sources = [f.read_text(errors="ignore") for f in Path("BakaSU/kernel").rglob("*.c")]
+
+          def check(name):
+              ret, params = HOOKS[name]
+              pat = re.compile(r"^(int|void)\s+(?:__\w+\s+)*" + name + r"\s*\(([^)]*)\)\s*\{", re.M)
+              found = [(m.group(1), m.group(2)) for s in sources for m in pat.finditer(s)]
+              if any(r == ret and types(p) == types(params) for r, p in found):
+                  print(f"  OK: {name}")
+                  return True
+              msg = f"{name}: definisi tidak ada atau signature berbeda. Ditemukan: {found}"
+              if name in OPTIONAL:
+                  print(f"::warning::{msg} (hook opsional dilewati)")
+                  return False
+              sys.exit(f"::error::{msg}")
+
+          # Verifikasi SEMUA hook dulu, baru menyentuh source kernel
+          available = {name: check(name) for name in HOOKS}
+          POST = available["ksu_handle_post_execveat"]
+
+          def extern(name):
+              ret, params = HOOKS[name]
+              return f"extern {ret} {name}({params});\n"
+
+          for path in ("fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c"):
+              if "ksu_handle_" in Path(path).read_text(errors="ignore"):
+                  sys.exit(f"::error::{path} sudah berisi hook ksu_handle_*; jangan dipatch dua kali")
+
+          # vfs_read dan input ditangani AUTO_*_HOOK, jadi tidak boleh ada hook manual
+          for path, sym in (("fs/read_write.c", "ksu_handle_sys_read"),
+                            ("drivers/input/input.c", "ksu_handle_input_handle_event")):
+              if sym in Path(path).read_text(errors="ignore"):
+                  sys.exit(f"::error::{path} sudah berisi {sym}; akan ganda dengan AUTO hook")
 
           def sub(path, pattern, repl, count=1):
               p = Path(path)
@@ -225,50 +290,42 @@ jobs:
           def after(path, anchor, code, count=1):
               sub(path, anchor, lambda m: m.group(0) + code, count)
 
-          POST = any("ksu_handle_post_execveat" in f.read_text(errors="ignore")
-                     for f in Path("BakaSU/kernel").rglob("*.c"))
-
           # reboot
-          before("kernel/reboot.c", r"SYSCALL_DEFINE4\(reboot,", block(
-              "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n"
-              "\t\t\t\t void __user **arg);\n"))
+          before("kernel/reboot.c", r"SYSCALL_DEFINE4\(reboot,",
+              block(extern("ksu_handle_sys_reboot")))
           before("kernel/reboot.c", r"\t/\* We only trust the superuser",
               block("\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"))
 
           # execveat
-          decl = ("extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
-                  "\t\t\t       void *argv, void *envp, int *flags);\n")
+          decl = extern("ksu_handle_execveat")
           if POST:
-              decl += ("extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n"
-                       "\t\t\t\t    void *argv, void *envp, int *flags, int *retval);\n")
+              decl += extern("ksu_handle_post_execveat")
           before("fs/exec.c", r"static int do_execveat_common\(", block(decl))
           after("fs/exec.c", r"\tif \(IS_ERR\(filename\)\)\n\t\treturn PTR_ERR\(filename\);\n",
               block("\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"))
           if POST:
+              # Jalur sukses dialihkan ke out_ret, sehingga putname() tetap hanya sekali
               sub("fs/exec.c",
                   r"\tputname\(filename\);\n\tif \(displaced\)\n\t\tput_files_struct\(displaced\);\n\treturn retval;\n",
-                  lambda m: "\tif (displaced) {\n\t\tput_files_struct(displaced);\n\t\tdisplaced = NULL;\n\t}\n\tgoto out_ret;\n")
+                  lambda m: "\tif (displaced)\n\t\tput_files_struct(displaced);\n\tgoto out_ret;\n")
               after("fs/exec.c", r"\nout_ret:\n", block(
                   "\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n"))
 
           # faccessat
-          before("fs/open.c", r"SYSCALL_DEFINE3\(faccessat,", block(
-              "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
-              "\t\t\t\tint *mode, int *flags);\n"))
+          before("fs/open.c", r"SYSCALL_DEFINE3\(faccessat,",
+              block(extern("ksu_handle_faccessat")))
           before("fs/open.c", r"\tif \(mode & ~S_IRWXO\)",
               block("\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"))
 
           # stat
           before("fs/stat.c",
-              r"#if !defined\(__ARCH_WANT_STAT64\) \|\| defined\(__ARCH_WANT_SYS_NEWFSTATAT\)", block(
-              "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
-              "\t\t\t   int *flags);\n"
-              "extern void ksu_handle_newfstat_ret(unsigned int *fd,\n"
-              "\t\t\t\t    struct stat __user **statbuf_ptr);\n"
-              "#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n"
-              "extern void ksu_handle_fstat64_ret(unsigned long *fd,\n"
-              "\t\t\t\t   struct stat64 __user **statbuf_ptr);\n"
-              "#endif\n"))
+              r"#if !defined\(__ARCH_WANT_STAT64\) \|\| defined\(__ARCH_WANT_SYS_NEWFSTATAT\)",
+              block(extern("ksu_handle_stat")
+                    + extern("ksu_handle_newfstat_ret")
+                    + "#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n"
+                    + extern("ksu_handle_fstat64_ret")
+                    + "#endif\n"))
+          # Tepat 2 lokasi: newfstatat (64-bit) dan fstatat64 (compat 32-bit)
           before("fs/stat.c", r"\terror = vfs_fstatat\(dfd, filename, &stat, flag\);",
               block("\tksu_handle_stat(&dfd, &filename, &flag);\n"), count=2)
           for name, fn in (("newfstat", "ksu_handle_newfstat_ret"),
@@ -280,6 +337,30 @@ jobs:
           print(f"Hook terpasang (post_execveat={'ya' if POST else 'tidak'})")
           PY
           grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/stat.c kernel/reboot.c
+
+      # BBR di 4.9 belum punya pacing internal, jadi wajib memakai qdisc fq.
+      # 4.9 juga belum punya opsi Kconfig DEFAULT_FQ, sehingga diset lewat source.
+      - name: Jadikan fq sebagai qdisc default (untuk BBR)
+        working-directory: kernel
+        run: |
+          python3 - << 'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path("net/sched/sch_fq.c")
+          s = p.read_text(errors="surrogateescape")
+          if 'qdisc_set_default("fq")' in s:
+              print("sch_fq.c sudah di-patch; skip.")
+          else:
+              old = ("\tret = register_qdisc(&fq_qdisc_ops);\n"
+                     "\tif (ret)\n"
+                     "\t\tkmem_cache_destroy(fq_flow_cachep);\n")
+              if s.count(old) != 1:
+                  sys.exit("::error::net/sched/sch_fq.c: pola fq_module_init tidak cocok")
+              s = s.replace(old, old + "\telse\n\t\tqdisc_set_default(\"fq\");\n")
+              p.write_text(s, errors="surrogateescape")
+              print("PATCHED: fq menjadi qdisc default")
+          PY
 
       - name: Suntikkan konfigurasi BakaSU, Kali NetHunter & Tweak Efisiensi
         working-directory: kernel
@@ -298,9 +379,6 @@ jobs:
           $CFG --enable KSU_MANUAL_HOOK
           $CFG --disable KSU_TRACEPOINT_HOOK
           $CFG --disable KSU_SUSFS
-          $CFG --disable KSU_KPROBES_HOOK
-          $CFG --disable KSU_WITH_KPROBES
-          $CFG --disable KSU_SYSCALL_TABLE_HOOK
           $CFG --disable KPROBE_EVENTS
           $CFG --disable BPF_EVENTS
           $CFG --enable OVERLAY_FS
@@ -319,9 +397,7 @@ jobs:
 
           # --- 3. Kali NetHunter: USB Wi-Fi Adapter Umum ---
           $CFG --enable WLAN
-          $CFG --enable WLAN_VENDOR_ATHEROS
           $CFG --enable WLAN_VENDOR_ATH
-          $CFG --enable ATH_CARDS
           $CFG --enable WLAN_VENDOR_RALINK
           $CFG --enable WLAN_VENDOR_REALTEK
           # ATH9K_HTC wajib module (=m) agar tidak bentrok simbol htc_* dengan qcacld-3.0
@@ -345,6 +421,7 @@ jobs:
           $CFG --enable USB_GADGET
           $CFG --enable USB_CONFIGFS
           $CFG --enable USB_CONFIGFS_F_HID
+          $CFG --enable USB_CONFIGFS_MASS_STORAGE
           $CFG --enable USB_F_HID
           $CFG --enable UHID
           $CFG --enable HIDRAW
@@ -369,7 +446,6 @@ jobs:
           $CFG --set-str DEFAULT_TCP_CONG "bbr"
           $CFG --enable NET_SCHED
           $CFG --enable NET_SCH_FQ
-          $CFG --enable DEFAULT_FQ
 
           # --- 7. Nonaktifkan LTO ---
           $CFG --disable LTO
@@ -389,6 +465,37 @@ jobs:
           $CFG --set-str LOCALVERSION "$KERNEL_LOCALVERSION"
           $CFG --disable LOCALVERSION_AUTO
 
+          # --- 11. Timer & idle lebih efisien ---
+          $CFG --enable NO_HZ_IDLE
+          $CFG --disable NO_HZ_FULL
+          $CFG --disable HZ_100
+          $CFG --disable HZ_250
+          $CFG --enable HZ_300
+          $CFG --disable HZ_1000
+
+          # --- 12. Kompresi RAM ringan berbasis LZ4 ---
+          $CFG --enable ZRAM
+          $CFG --enable CRYPTO_LZ4
+          $CFG --enable CRYPTO_LZ4HC
+
+          # --- 13. Matikan overhead debugging berat ---
+          # DEBUG_KERNEL tetap aktif demi KALLSYMS_ALL (di step berikutnya).
+          $CFG --disable DEBUG_INFO
+          $CFG --disable FTRACE
+          $CFG --disable SCHED_DEBUG
+          $CFG --disable PM_DEBUG
+          $CFG --disable LOCKDEP
+          $CFG --disable PROVE_LOCKING
+          $CFG --disable DEBUG_SPINLOCK
+
+          # --- 14. I/O scheduler ringan untuk UFS (deadline, hindari CFQ) ---
+          $CFG --enable IOSCHED_NOOP
+          $CFG --enable IOSCHED_DEADLINE
+          $CFG --enable DEFAULT_DEADLINE
+          $CFG --disable DEFAULT_CFQ
+          $CFG --disable DEFAULT_NOOP
+          $CFG --set-str DEFAULT_IOSCHED "deadline"
+
       - name: Config tambahan BakaSU
         working-directory: kernel
         run: |
@@ -400,7 +507,7 @@ jobs:
           $CFG --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
           $CFG --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
 
-      - name: Compile Kernel (Image.gz-dtb & dtbo.img)
+      - name: Compile Kernel (Image.gz-dtb & modules)
         working-directory: kernel
         run: |
           set -o pipefail
@@ -432,63 +539,52 @@ jobs:
           make "${MAKE_ARGS[@]}" "$DEVICE_DEFCONFIG"
           make "${MAKE_ARGS[@]}" olddefconfig
 
-          for o in KALLSYMS_ALL KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+          echo "=== Verifikasi config penting ==="
+          die() { echo "::error::$1"; exit 1; }
+          on() { grep -qx "CONFIG_$1=y" out/.config; }
+          kconfig_has() { grep -qE "^[[:space:]]*config[[:space:]]+$1[[:space:]]*$" drivers/kernelsu/Kconfig; }
+
+          # Opsi KSU hanya diwajibkan kalau memang ada di Kconfig BakaSU
+          for o in KSU KSU_MANUAL_HOOK KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
                    KSU_MANUAL_HOOK_AUTO_INITRC_HOOK KSU_MANUAL_HOOK_AUTO_INPUT_HOOK; do
-            grep -qx "CONFIG_${o}=y" out/.config || { echo "::error::CONFIG_${o} mati"; exit 1; }
-          done
-
-          echo "=== Verifikasi config penting (strict) ==="
-          grep -E "CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_TRACEPOINT_HOOK=|CONFIG_ATH9K_HTC=|CONFIG_LOCALVERSION=|CONFIG_OVERLAY_FS=" out/.config || true
-
-          # KSU wajib =y
-          if ! grep -qx 'CONFIG_KSU=y' out/.config; then
-            echo "::error::CONFIG_KSU=y tidak aktif"
-            exit 1
-          fi
-
-          # OVERLAY_FS wajib =y
-          if ! grep -qx 'CONFIG_OVERLAY_FS=y' out/.config; then
-            echo "::error::CONFIG_OVERLAY_FS=y tidak aktif"
-            exit 1
-          fi
-
-          # KSU_MANUAL_HOOK wajib =y jika Kconfig menyediakannya
-          HAS_MANUAL_HOOK_CFG=0
-          for kcfg in drivers/kernelsu/Kconfig BakaSU/kernel/Kconfig; do
-            if [ -f "$kcfg" ] && grep -q 'config KSU_MANUAL_HOOK' "$kcfg"; then
-              HAS_MANUAL_HOOK_CFG=1
-              break
+            if kconfig_has "$o"; then
+              on "$o" || die "CONFIG_${o} tidak aktif padahal ada di Kconfig BakaSU"
+            else
+              echo "::warning::${o} tidak ada di Kconfig BakaSU (mungkin berganti nama)"
             fi
           done
-          if [ "$HAS_MANUAL_HOOK_CFG" = "1" ]; then
-            if ! grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config; then
-              echo "::error::CONFIG_KSU_MANUAL_HOOK=y tidak aktif (padahal Kconfig menyediakannya)"
-              exit 1
-            fi
-          fi
+          for o in KSU_TRACEPOINT_HOOK KSU_SUSFS; do
+            if on "$o"; then die "CONFIG_${o} harus mati"; fi
+          done
 
-          # LTO harus mati
-          if grep -qx 'CONFIG_LTO_CLANG=y' out/.config; then
-            echo "::error::CONFIG_LTO_CLANG masih aktif"
-            exit 1
+          # Fitur wajib
+          for o in OVERLAY_FS KALLSYMS_ALL USB_CONFIGFS_F_HID USB_CONFIGFS_MASS_STORAGE \
+                   IKCONFIG_PROC NET_SCH_FQ TCP_CONG_BBR; do
+            on "$o" || die "CONFIG_${o}=y tidak aktif"
+          done
+          grep -qx 'CONFIG_ATH9K_HTC=m' out/.config || die "CONFIG_ATH9K_HTC harus =m"
+          grep -qx "CONFIG_LOCALVERSION=\"${KERNEL_LOCALVERSION}\"" out/.config || die "LOCALVERSION salah"
+
+          # LTO harus mati (semua varian)
+          if grep -E '^CONFIG_LTO(_CLANG(_THIN|_FULL)?)?=y' out/.config; then
+            die "LTO masih aktif"
           fi
 
           # DT2W / gesture wake harus mati
-          if grep -qE '^CONFIG_[A-Z0-9_]*(DT2W|DOUBLE_?TAP|WAKE_GESTURE)[A-Z0-9_]*=y' out/.config; then
-            echo "::error::DT2W/gesture masih aktif:"
-            grep -E '^CONFIG_[A-Z0-9_]*(DT2W|DOUBLE_?TAP|WAKE_GESTURE)[A-Z0-9_]*=y' out/.config || true
-            exit 1
+          if grep -E '^CONFIG_[A-Z0-9_]*(DT2W|DOUBLE_?TAP|WAKE_GESTURE|WAKEUP_GESTURE)[A-Z0-9_]*=y' out/.config; then
+            die "DT2W/gesture masih aktif"
           fi
 
-          # Driver opsional: terima =y atau =m, warning jika ter-drop
-          for o in ATH9K_HTC RT2800USB RTL8187 BT_HIDP NFC_NCI NFC_NQ; do
-            if ! grep -qE "^CONFIG_${o}=(y|m)$" out/.config; then
-              echo "::warning::CONFIG_${o} tidak aktif (driver opsional ter-drop oleh olddefconfig)"
-            fi
+          # Opsional: cukup warning
+          for o in RT2800USB RTL8187 RTL8192CU BT_HCIBTUSB BT_HIDP BT_RFCOMM NFC_NCI NFC_NQ \
+                   CPU_FREQ_DEFAULT_GOV_SCHEDUTIL WQ_POWER_EFFICIENT_DEFAULT NO_HZ_IDLE HZ_300 \
+                   ZRAM CRYPTO_LZ4 CRYPTO_LZ4HC DEFAULT_DEADLINE DEFAULT_BBR; do
+            grep -qE "^CONFIG_${o}=(y|m)$" out/.config || echo "::warning::CONFIG_${o} tidak aktif"
           done
-
-          echo "=== Bukti hook KSU terpasang di source ==="
-          grep -rn "ksu_handle_" kernel/ fs/ drivers/input/ 2>/dev/null | head -n 50 || true
+          grep -E '^CONFIG_(HZ|DEFAULT_TCP_CONG|DEFAULT_IOSCHED)=' out/.config || true
+          for o in DEBUG_INFO FTRACE SCHED_DEBUG PM_DEBUG LOCKDEP PROVE_LOCKING DEBUG_SPINLOCK; do
+            if on "$o"; then echo "::warning::CONFIG_${o}=y masih aktif"; fi
+          done
 
           echo "=== Mulai kompilasi ($(nproc --all) threads) ==="
           if ! make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log; then
@@ -496,6 +592,17 @@ jobs:
             echo "=== RINGKASAN ERROR ==="
             grep -nE "error:|fatal error:|undefined reference|multiple definition" build.log | head -n 40 || true
             exit 1
+          fi
+
+          # MODULE_SIG_FORCE=y: module harus di-strip lalu ditandatangani, dan
+          # itu dilakukan oleh modules_install (file .ko mentah belum bertanda tangan)
+          echo "=== Strip & tandatangani module ==="
+          make "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="${GITHUB_WORKSPACE}/kernel/modroot" \
+            INSTALL_MOD_STRIP=1 modules_install 2>&1 | tee -a build.log
+          ko=$(find modroot -name ath9k_htc.ko | head -n 1)
+          [ -n "$ko" ] || die "ath9k_htc.ko tidak terbentuk"
+          if grep -qx 'CONFIG_MODULE_SIG_FORCE=y' out/.config; then
+            tail -c 28 "$ko" | grep -q "Module signature appended" || die "ath9k_htc.ko belum ditandatangani"
           fi
 
           echo "=== UTSRelease final ==="
@@ -508,17 +615,16 @@ jobs:
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules/system/lib/modules/placeholder
           cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
-          if [ -f kernel/out/arch/arm64/boot/dtbo.img ]; then
-            cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/
-          fi
+          # Tree ini tidak menghasilkan dtbo.img; partisi dtbo bawaan ROM tetap dipakai
           mkdir -p AnyKernel3/modules/system/lib/modules
-          find kernel/out -name "*.ko" -exec cp {} AnyKernel3/modules/system/lib/modules/ \; || true
+          find kernel/modroot -name "*.ko" -exec cp {} AnyKernel3/modules/system/lib/modules/ \;
+          ls -lh AnyKernel3/modules/system/lib/modules/
 
           cat > AnyKernel3/anykernel.sh << 'AK'
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
           properties() { '
-          kernel.string=Jawirprek Kernel 4.9 | BakaSU + NetHunter
+          kernel.string=Jawirprek Kernel 4.9 | BakaSU + NetHunter (akatsuki / SOV39)
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -546,7 +652,7 @@ jobs:
           ls -lh "${ZIP_NAME}"
 
       - name: Upload AnyKernel3 ZIP Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Jawirprek-Kernel-akatsuki-4.9-BakaSU
           path: ${{ env.ZIP_NAME }}
@@ -563,16 +669,11 @@ jobs:
 
           ws = Path(os.environ.get("GITHUB_WORKSPACE", "."))
           log = ws / "kernel" / "build.log"
-          if not log.exists():
-              for cand in [Path("kernel/build.log"), Path("build.log")]:
-                  if cand.exists():
-                      log = cand
-                      break
 
           if not log.exists():
               print("## Build Error Summary")
               print("")
-              print("`kernel/build.log` tidak ditemukan.")
+              print("`kernel/build.log` tidak ditemukan (gagal sebelum kompilasi).")
               raise SystemExit(0)
 
           lines = log.read_text(errors="ignore").splitlines()
@@ -609,7 +710,7 @@ jobs:
 
       - name: Upload build.log jika gagal
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: build-log
           path: kernel/build.log
