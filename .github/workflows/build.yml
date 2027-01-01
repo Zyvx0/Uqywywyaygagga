@@ -9,9 +9,9 @@ on:
         default: "tama_akatsuki_defconfig"
         type: string
       ksu_ref:
-        description: "Tag/branch BakaSU (kosong = auto-detect default branch)"
+        description: "Tag/branch BakaSU"
         required: false
-        default: ""
+        default: "v4.2.0-rc3"
         type: string
 
 env:
@@ -19,7 +19,7 @@ env:
   DEVICE_CODENAME: "akatsuki"
   ZIP_NAME: "Jawirprek-Kernel-akatsuki-4.9-A13-BakaSU-NH.zip"
   DEVICE_DEFCONFIG: ${{ inputs.defconfig || 'tama_akatsuki_defconfig' }}
-  KSU_REF: ${{ inputs.ksu_ref || '' }}
+  KSU_REF: ${{ inputs.ksu_ref || 'v4.2.0-rc3' }}
   BAKASU_URL: "https://github.com/Baka-SU/BakaSU.git"
   KERNEL_REPO: "https://github.com/LineageOS/android_kernel_sony_sdm845.git"
   KERNEL_BRANCH: "lineage-20"
@@ -33,7 +33,7 @@ env:
 jobs:
   build:
     name: Compile Kernel 4.9 (SDM845 / tama)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
 
     steps:
@@ -58,9 +58,55 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache cpio curl flex \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            git libelf-dev libncurses5-dev libssl-dev lz4 \
+            git libelf-dev libncurses-dev libssl-dev lz4 \
             python3 rsync unzip wget zip zstd device-tree-compiler \
             ca-certificates xz-utils
+
+      - name: Patch OpenSSL 3.0 deprecation warnings (extract-cert.c & sign-file.c)
+        working-directory: kernel
+        run: |
+          python3 - << 'PY'
+          from pathlib import Path
+
+          PRAGMA = (
+              "\n/* OpenSSL 3.0 deprecates the ENGINE API, but kernel 4.9 host\n"
+              " * tools still use it. Silence the warning until someone fixes it. */\n"
+              "#pragma GCC diagnostic ignored \"-Wdeprecated-declarations\"\n"
+          )
+          MARKER = "OpenSSL 3.0 deprecates the ENGINE API"
+
+          targets = [
+              Path("certs/extract-cert.c"),
+              Path("scripts/sign-file.c"),
+          ]
+
+          for p in targets:
+              if not p.exists():
+                  print(f"  SKIP (tidak ada): {p}")
+                  continue
+              txt = p.read_text(errors="ignore")
+              if MARKER in txt:
+                  print(f"  ALREADY PATCHED: {p}")
+                  continue
+              lines = txt.splitlines(keepends=True)
+              insert_at = -1
+              for i, ln in enumerate(lines):
+                  if ln.strip().startswith("#include <openssl/engine.h>"):
+                      insert_at = i + 1
+                      break
+              if insert_at == -1:
+                  for i, ln in enumerate(lines):
+                      if ln.strip().startswith("#include"):
+                          insert_at = i + 1
+              if insert_at == -1:
+                  insert_at = 0
+              lines.insert(insert_at, PRAGMA)
+              p.write_text("".join(lines))
+              print(f"  PATCHED: {p}")
+          PY
+
+          echo "=== Verifikasi pragma terpasang ==="
+          grep -n "Wdeprecated-declarations" certs/extract-cert.c scripts/sign-file.c || true
 
       - name: Cache ZyC Clang 14
         id: cache-clang
@@ -155,404 +201,85 @@ jobs:
           echo "=== Isi drivers/kernelsu/Kconfig ==="
           cat drivers/kernelsu/Kconfig
 
-      - name: Patch kompatibilitas Linux 4.9 & Manual Hooks BakaSU
+      - name: Manual hooks BakaSU (Linux 4.9)
         working-directory: kernel
         run: |
-          echo "=== Mapping header sched Linux 4.11+ -> <linux/sched.h> ==="
-          SCHED_HEADERS=(
-            "linux/sched/signal.h" "linux/sched/task.h" "linux/sched/mm.h"
-            "linux/sched/user.h" "linux/sched/debug.h" "linux/sched/coredump.h"
-            "linux/sched/cputime.h" "linux/sched/jobctl.h" "linux/sched/rt.h"
-            "linux/sched/stat.h" "linux/sched/clock.h"
-          )
-          for hdr in "${SCHED_HEADERS[@]}"; do
-            cnt=$(grep -rl "#include <${hdr}>" BakaSU/kernel drivers/kernelsu 2>/dev/null | wc -l || true)
-            echo "  ${hdr} -> <linux/sched.h> (file cocok: ${cnt})"
-          done
-
-          SED_ARGS=()
-          for hdr in "${SCHED_HEADERS[@]}"; do
-            SED_ARGS+=(-e "s|#include <${hdr}>|#include <linux/sched.h>|g")
-          done
-          if [ ! -f include/linux/compiler_types.h ]; then
-            echo "include/linux/compiler_types.h tidak ada -> map ke <linux/compiler.h>"
-            SED_ARGS+=(-e 's|#include <linux/compiler_types.h>|#include <linux/compiler.h>|g')
-          fi
-          find -L BakaSU/kernel drivers/kernelsu -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null \
-            | xargs -r sed -i "${SED_ARGS[@]}"
-
-          python3 - << 'EOF'
-          import re
-          import sys
+          python3 - << 'PY'
+          import re, sys
           from pathlib import Path
 
-          # ============================================================
-          # Helpers
-          # ============================================================
-          def iter_bakasu_c_files():
-              """Iterasi semua .c BakaSU, dedup symlink via inode."""
-              seen = set()
-              for base in [Path("BakaSU/kernel"), Path("drivers/kernelsu")]:
-                  if not base.exists():
-                      continue
-                  for f in base.rglob("*.c"):
-                      try:
-                          st = f.stat()
-                      except Exception:
-                          continue
-                      key = (st.st_dev, st.st_ino)
-                      if key in seen:
-                          continue
-                      seen.add(key)
-                      yield f
+          G = "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+          E = "#endif\n"
+          def block(s): return G + s + E
 
-          def strip_comments(txt: str) -> str:
-              txt = re.sub(r'/\*.*?\*/', '', txt, flags=re.S)
-              txt = re.sub(r'//[^\n]*', '', txt)
-              return txt
+          def sub(path, pattern, repl, count=1):
+              p = Path(path)
+              new, n = re.subn(pattern, repl, p.read_text(errors="surrogateescape"))
+              if n != count:
+                  sys.exit(f"::error::{path}: pola cocok {n}x, harusnya {count}x: {pattern}")
+              p.write_text(new, errors="surrogateescape")
 
-          def find_insert_pos(lines):
-              depth = 0
-              last_top_include = -1
-              for i, line in enumerate(lines):
-                  s = line.lstrip()
-                  if s.startswith(("#if", "#ifdef", "#ifndef")):
-                      depth += 1
-                  elif s.startswith("#endif"):
-                      if depth > 0:
-                          depth -= 1
-                  elif s.startswith("#include") and depth == 0:
-                      last_top_include = i
-              if last_top_include >= 0:
-                  return last_top_include + 1
-              for i, line in enumerate(lines):
-                  if line.lstrip().startswith("#include"):
-                      return i + 1
-              return 0
+          def before(path, anchor, code, count=1):
+              sub(path, anchor, lambda m: code + m.group(0), count)
 
-          def inject_after_includes(path: Path, marker: str, code: str):
-              if not path.exists():
-                  return False
-              txt = path.read_text(errors="ignore")
-              if marker in txt:
-                  return False
-              lines = txt.splitlines(keepends=True)
-              idx = find_insert_pos(lines)
-              lines.insert(idx, code)
-              path.write_text("".join(lines))
-              print(f"  [patched {marker}] {path}")
-              return True
+          def after(path, anchor, code, count=1):
+              sub(path, anchor, lambda m: m.group(0) + code, count)
 
-          # ============================================================
-          # 1) Smart kvmalloc shim
-          # ============================================================
-          def kernel_has_symbol(symbol):
-              for h in ["include/linux/mm.h", "include/linux/slab.h", "include/linux/vmalloc.h"]:
-                  p = Path(h)
-                  if not p.exists():
-                      continue
-                  txt = strip_comments(p.read_text(errors="ignore"))
-                  if re.search(rf'\b{re.escape(symbol)}\s*\(', txt):
-                      return True
-              return False
+          POST = any("ksu_handle_post_execveat" in f.read_text(errors="ignore")
+                     for f in Path("BakaSU/kernel").rglob("*.c"))
 
-          KV_SYMBOLS = ["kvmalloc", "kvmalloc_array", "kvzalloc", "kvcalloc", "kvfree"]
-          missing_kv = [s for s in KV_SYMBOLS if not kernel_has_symbol(s)]
-          print(f"Simbol kvmalloc* yang belum ada di header kernel: {missing_kv or '(semua sudah ada)'}")
+          # reboot
+          before("kernel/reboot.c", r"SYSCALL_DEFINE4\(reboot,", block(
+              "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n"
+              "\t\t\t\t void __user **arg);\n"))
+          before("kernel/reboot.c", r"\t/\* We only trust the superuser",
+              block("\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"))
 
-          if missing_kv:
-              alloc_fn = "__ksu_49_kvmalloc" if "kvmalloc" in missing_kv else "kvmalloc"
-              arr_fn = "__ksu_49_kvmalloc_array" if "kvmalloc_array" in missing_kv else "kvmalloc_array"
+          # execveat
+          decl = ("extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+                  "\t\t\t       void *argv, void *envp, int *flags);\n")
+          if POST:
+              decl += ("extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n"
+                       "\t\t\t\t    void *argv, void *envp, int *flags, int *retval);\n")
+          before("fs/exec.c", r"static int do_execveat_common\(", block(decl))
+          after("fs/exec.c", r"\tif \(IS_ERR\(filename\)\)\n\t\treturn PTR_ERR\(filename\);\n",
+              block("\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"))
+          if POST:
+              sub("fs/exec.c",
+                  r"\tputname\(filename\);\n\tif \(displaced\)\n\t\tput_files_struct\(displaced\);\n\treturn retval;\n",
+                  lambda m: "\tif (displaced) {\n\t\tput_files_struct(displaced);\n\t\tdisplaced = NULL;\n\t}\n\tgoto out_ret;\n")
+              after("fs/exec.c", r"\nout_ret:\n", block(
+                  "\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n"))
 
-              shim_lines = [
-                  "",
-                  "/* KSU_49_KVMALLOC_ARRAY_SHIM */",
-                  "#include <linux/version.h>",
-                  "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)",
-                  "#include <linux/slab.h>",
-                  "#include <linux/vmalloc.h>",
-                  "#include <linux/mm.h>",
-                  "#include <linux/limits.h>",
-              ]
-              if "kvmalloc" in missing_kv:
-                  shim_lines += [
-                      "static inline void *__ksu_49_kvmalloc(size_t size, gfp_t flags)",
-                      "{",
-                      "    void *ret;",
-                      "    ret = kmalloc(size, flags | __GFP_NOWARN);",
-                      "    if (!ret)",
-                      "        ret = (flags & __GFP_ZERO) ? vzalloc(size) : vmalloc(size);",
-                      "    return ret;",
-                      "}",
-                      "#ifdef kvmalloc",
-                      "#undef kvmalloc",
-                      "#endif",
-                      "#define kvmalloc __ksu_49_kvmalloc",
-                  ]
-              if "kvmalloc_array" in missing_kv:
-                  shim_lines += [
-                      "static inline void *__ksu_49_kvmalloc_array(size_t n, size_t size, gfp_t flags)",
-                      "{",
-                      "    if (size != 0 && n > SIZE_MAX / size)",
-                      "        return NULL;",
-                      f"    return {alloc_fn}(n * size, flags);",
-                      "}",
-                      "#ifdef kvmalloc_array",
-                      "#undef kvmalloc_array",
-                      "#endif",
-                      "#define kvmalloc_array __ksu_49_kvmalloc_array",
-                  ]
-              if "kvzalloc" in missing_kv:
-                  shim_lines += [
-                      "static inline void *__ksu_49_kvzalloc(size_t size, gfp_t flags)",
-                      "{",
-                      f"    return {alloc_fn}(size, flags | __GFP_ZERO);",
-                      "}",
-                      "#ifdef kvzalloc",
-                      "#undef kvzalloc",
-                      "#endif",
-                      "#define kvzalloc __ksu_49_kvzalloc",
-                  ]
-              if "kvcalloc" in missing_kv:
-                  shim_lines += [
-                      "static inline void *__ksu_49_kvcalloc(size_t n, size_t size, gfp_t flags)",
-                      "{",
-                      f"    return {arr_fn}(n, size, flags | __GFP_ZERO);",
-                      "}",
-                      "#ifdef kvcalloc",
-                      "#undef kvcalloc",
-                      "#endif",
-                      "#define kvcalloc __ksu_49_kvcalloc",
-                  ]
-              if "kvfree" in missing_kv:
-                  shim_lines += [
-                      "static inline void __ksu_49_kvfree(const void *addr)",
-                      "{",
-                      "    if (is_vmalloc_addr(addr))",
-                      "        vfree(addr);",
-                      "    else",
-                      "        kfree(addr);",
-                      "}",
-                      "#ifdef kvfree",
-                      "#undef kvfree",
-                      "#endif",
-                      "#define kvfree __ksu_49_kvfree",
-                  ]
-              shim_lines += ["#endif", ""]
-              kvmalloc_shim = "\n".join(shim_lines) + "\n"
+          # faccessat
+          before("fs/open.c", r"SYSCALL_DEFINE3\(faccessat,", block(
+              "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+              "\t\t\t\tint *mode, int *flags);\n"))
+          before("fs/open.c", r"\tif \(mode & ~S_IRWXO\)",
+              block("\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"))
 
-              KV_CALL_RE = re.compile(r"\b(kvmalloc|kvzalloc|kvcalloc|kvmalloc_array|kvfree)\s*\(")
-              kv_patched = 0
-              for f in iter_bakasu_c_files():
-                  content = f.read_text(errors="ignore")
-                  if "KSU_49_KVMALLOC_ARRAY_SHIM" in content:
-                      continue
-                  if not KV_CALL_RE.search(content):
-                      continue
-                  if inject_after_includes(f, "KSU_49_KVMALLOC_ARRAY_SHIM", kvmalloc_shim):
-                      kv_patched += 1
-              print(f"kvmalloc shim disuntik ke {kv_patched} file .c BakaSU")
+          # stat
+          before("fs/stat.c",
+              r"#if !defined\(__ARCH_WANT_STAT64\) \|\| defined\(__ARCH_WANT_SYS_NEWFSTATAT\)", block(
+              "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
+              "\t\t\t   int *flags);\n"
+              "extern void ksu_handle_newfstat_ret(unsigned int *fd,\n"
+              "\t\t\t\t    struct stat __user **statbuf_ptr);\n"
+              "#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n"
+              "extern void ksu_handle_fstat64_ret(unsigned long *fd,\n"
+              "\t\t\t\t   struct stat64 __user **statbuf_ptr);\n"
+              "#endif\n"))
+          before("fs/stat.c", r"\terror = vfs_fstatat\(dfd, filename, &stat, flag\);",
+              block("\tksu_handle_stat(&dfd, &filename, &flag);\n"), count=2)
+          for name, fn in (("newfstat", "ksu_handle_newfstat_ret"),
+                           ("fstat64", "ksu_handle_fstat64_ret")):
+              sub("fs/stat.c",
+                  rf"(SYSCALL_DEFINE2\({name},[^{{]*\{{[^}}]*?)(\n\treturn error;)",
+                  lambda m: m.group(1) + "\n" + block(f"\t{fn}(&fd, &statbuf);\n").rstrip("\n") + m.group(2))
 
-          # ============================================================
-          # 2) poll shim
-          # ============================================================
-          poll_shim = (
-              "\n/* KSU_49_POLL_SHIM */\n"
-              "#include <linux/version.h>\n"
-              "#include <linux/poll.h>\n"
-              "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)\n"
-              "#ifndef __poll_t\n"
-              "typedef unsigned int __poll_t;\n"
-              "#endif\n"
-              "#ifndef EPOLLIN\n"
-              "#define EPOLLIN POLLIN\n"
-              "#endif\n"
-              "#ifndef EPOLLRDNORM\n"
-              "#define EPOLLRDNORM POLLRDNORM\n"
-              "#endif\n"
-              "#ifndef EPOLLOUT\n"
-              "#define EPOLLOUT POLLOUT\n"
-              "#endif\n"
-              "#ifndef EPOLLWRNORM\n"
-              "#define EPOLLWRNORM POLLWRNORM\n"
-              "#endif\n"
-              "#ifndef EPOLLERR\n"
-              "#define EPOLLERR POLLERR\n"
-              "#endif\n"
-              "#ifndef EPOLLHUP\n"
-              "#define EPOLLHUP POLLHUP\n"
-              "#endif\n"
-              "#endif\n\n"
-          )
-          POLL_RE = re.compile(r"\b(__poll_t|EPOLL(IN|RDNORM|OUT|WRNORM|ERR|HUP))\b")
-          poll_patched = 0
-          for f in iter_bakasu_c_files():
-              content = f.read_text(errors="ignore")
-              if "KSU_49_POLL_SHIM" in content:
-                  continue
-              if not POLL_RE.search(content):
-                  continue
-              if inject_after_includes(f, "KSU_49_POLL_SHIM", poll_shim):
-                  poll_patched += 1
-          print(f"poll shim disuntik ke {poll_patched} file .c BakaSU")
-
-          # ============================================================
-          # 3) __trace_printk stub di bpf_trace.c
-          # ============================================================
-          bpf_stub = (
-              "\n/* KSUN_FIX_TRACE_PRINTK */\n"
-              "#ifdef __trace_printk\n"
-              "#undef __trace_printk\n"
-              "#endif\n"
-              "static inline int __ksu_noop_trace_printk(unsigned long ip, const char *fmt, ...) { return 0; }\n"
-              "#define __trace_printk __ksu_noop_trace_printk\n\n"
-          )
-          inject_after_includes(Path("kernel/trace/bpf_trace.c"), "KSUN_FIX_TRACE_PRINTK", bpf_stub)
-
-          # ============================================================
-          # 4) Scan definisi ksu_handle_*
-          # ============================================================
-          FUNC_DEF_RE = re.compile(
-              r'(?m)^[ \t]*(?:__\w+\s+|__attribute__\s*\(\([^)]*\)\)\s*)*'
-              r'(int|long|bool|void|ssize_t)\s+'
-              r'(?:__\w+\s+)*'
-              r'(ksu_handle_\w+)\s*\(([^)]*)\)\s*\{'
-          )
-
-          defs = {}
-          for f in iter_bakasu_c_files():
-              txt = strip_comments(f.read_text(errors="ignore"))
-              for m in FUNC_DEF_RE.finditer(txt):
-                  ret, name, args = m.group(1), m.group(2), " ".join(m.group(3).split())
-                  if name not in defs:
-                      defs[name] = (ret, args, str(f))
-
-          print("=== Daftar definisi ksu_handle_* di source BakaSU ===")
-          for name in sorted(defs):
-              ret, args, src = defs[name]
-              print(f"  [def] {ret} {name}({args})  <- {src}")
-          if not defs:
-              print("  (tidak ada definisi ksu_handle_* ditemukan!)")
-
-          def make_extern(name):
-              if name not in defs:
-                  return None
-              ret, args, _ = defs[name]
-              return f"extern {ret} {name}({args});"
-
-          # ============================================================
-          # 5) Deteksi Kconfig macro manual hook
-          # ============================================================
-          def has_manual_hook_cfg():
-              for p in [Path("drivers/kernelsu/Kconfig"), Path("BakaSU/kernel/Kconfig")]:
-                  if p.exists() and "config KSU_MANUAL_HOOK" in p.read_text(errors="ignore"):
-                      return True
-              return False
-
-          HOOK_MACRO = "CONFIG_KSU_MANUAL_HOOK" if has_manual_hook_cfg() else "CONFIG_KSU"
-          print(f"HOOK_MACRO: {HOOK_MACRO}")
-
-          # ============================================================
-          # 6) Pasang 5 hook wajib + 1 opsional
-          # ============================================================
-          def patch_once(path_str, marker, extern_decl, pattern, replacement):
-              p = Path(path_str)
-              if not p.exists():
-                  print(f"  MISSING file: {path_str}")
-                  return False
-              txt = p.read_text(errors="ignore")
-              if marker in txt:
-                  print(f"  ALREADY PATCHED: {path_str}")
-                  return True
-              m = re.search(pattern, txt, flags=re.MULTILINE)
-              if not m:
-                  print(f"  PATTERN NOT FOUND: {path_str}")
-                  return False
-              new_txt = txt[:m.start()] + replacement(m) + txt[m.end():]
-              lines = new_txt.splitlines(keepends=True)
-              idx = find_insert_pos(lines)
-              lines.insert(idx, f"\n/* {marker} */\n{extern_decl}\n")
-              p.write_text("".join(lines))
-              print(f"  PATCHED: {path_str}")
-              return True
-
-          M = HOOK_MACRO
-          results = {}
-
-          # --- reboot ---
-          ex = make_extern("ksu_handle_sys_reboot")
-          results["reboot"] = bool(ex) and patch_once(
-              "kernel/reboot.c", "KSU_HOOK_REBOOT",
-              f"#ifdef {M}\n{ex}\n#endif",
-              r"(SYSCALL_DEFINE4\(reboot,[^{]+\{)",
-              lambda m: m.group(1) + f"\n#ifdef {M}\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
-          )
-
-          # --- execveat ---
-          ex = make_extern("ksu_handle_execveat")
-          results["execveat"] = bool(ex) and patch_once(
-              "fs/exec.c", "KSU_HOOK_EXEC",
-              f"#ifdef {M}\n{ex}\n#endif",
-              r"(static int do_execveat_common\([^)]+\)\s*\{[\s\S]*?)(\tif \(IS_ERR\(filename\)\))",
-              lambda m: m.group(1) + f"#ifdef {M}\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n" + m.group(2)
-          )
-
-          # --- faccessat ---
-          ex = make_extern("ksu_handle_faccessat")
-          results["faccessat"] = bool(ex) and patch_once(
-              "fs/open.c", "KSU_HOOK_OPEN",
-              f"#ifdef {M}\n{ex}\n#endif",
-              r"(SYSCALL_DEFINE3\(faccessat,[^{]+\{[\s\S]*?)(\tif \(mode & ~S_IRWXO\))",
-              lambda m: m.group(1) + f"#ifdef {M}\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n" + m.group(2)
-          )
-
-          # --- read: ksu_handle_vfs_read atau fallback ksu_handle_sys_read ---
-          if "ksu_handle_vfs_read" in defs:
-              ex = make_extern("ksu_handle_vfs_read")
-              results["read"] = patch_once(
-                  "fs/read_write.c", "KSU_HOOK_READ",
-                  f"#ifdef {M}\n{ex}\n#endif",
-                  r"(ssize_t vfs_read\(struct file \*file, char __user \*buf, size_t count, loff_t \*pos\)\s*\{[\s\S]*?)(\tif \(!\(file->f_mode & FMODE_READ\)\))",
-                  lambda m: m.group(1) + f"#ifdef {M}\n\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n#endif\n" + m.group(2)
-              )
-          elif "ksu_handle_sys_read" in defs:
-              ex = make_extern("ksu_handle_sys_read")
-              results["read"] = patch_once(
-                  "fs/read_write.c", "KSU_HOOK_READ",
-                  f"#ifdef {M}\n{ex}\n#endif",
-                  r"(^SYSCALL_DEFINE3\(read\b[^;{]*?\)\s*\{)",
-                  lambda m: m.group(1) + f"\n#ifdef {M}\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
-              )
-          else:
-              print("  MISSING: tidak ada ksu_handle_vfs_read maupun ksu_handle_sys_read di source BakaSU")
-              results["read"] = False
-
-          # --- stat ---
-          ex = make_extern("ksu_handle_stat")
-          results["stat"] = bool(ex) and patch_once(
-              "fs/stat.c", "KSU_HOOK_STAT",
-              f"#ifdef {M}\n{ex}\n#endif",
-              r"(int vfs_fstatat\([^)]+\)\s*\{[\s\S]*?)(\tif \(\(flag & ~\(AT_SYMLINK_NOFOLLOW \| AT_NO_AUTOMOUNT \|)",
-              lambda m: m.group(1) + f"#ifdef {M}\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n" + m.group(2)
-          )
-
-          # --- optional: input hook ---
-          ex = make_extern("ksu_handle_input_handle_event")
-          input_ok = bool(ex) and patch_once(
-              "drivers/input/input.c", "KSU_HOOK_INPUT",
-              f"#ifdef {M}\n{ex}\n#endif",
-              r"(static void input_handle_event\(struct input_dev \*dev, unsigned int type, unsigned int code, int value\)\s*\{[\s\S]*?)(\tif \(is_event_supported\(type, dev->evbit)",
-              lambda m: m.group(1) + f"#ifdef {M}\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n" + m.group(2)
-          )
-          if not input_ok:
-              print("  ::warning::Hook input tidak terpasang (opsional)")
-
-          failed = [k for k, v in results.items() if not v]
-          if failed:
-              print(f"::error::Hook wajib gagal: {failed}. Cek source BakaSU / ref.")
-              sys.exit(1)
-          print("Semua 5 hook wajib terpasang.")
-          EOF
+          print(f"Hook terpasang (post_execveat={'ya' if POST else 'tidak'})")
+          PY
+          grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/stat.c kernel/reboot.c
 
       - name: Suntikkan konfigurasi BakaSU, Kali NetHunter & Tweak Efisiensi
         working-directory: kernel
@@ -662,6 +389,17 @@ jobs:
           $CFG --set-str LOCALVERSION "$KERNEL_LOCALVERSION"
           $CFG --disable LOCALVERSION_AUTO
 
+      - name: Config tambahan BakaSU
+        working-directory: kernel
+        run: |
+          CFG="./scripts/config --file arch/arm64/configs/${DEVICE_DEFCONFIG}"
+          $CFG --enable DEBUG_KERNEL
+          $CFG --enable KALLSYMS
+          $CFG --enable KALLSYMS_ALL
+          $CFG --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
+          $CFG --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
+          $CFG --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
+
       - name: Compile Kernel (Image.gz-dtb & dtbo.img)
         working-directory: kernel
         run: |
@@ -693,6 +431,11 @@ jobs:
           echo "=== Generate .config ==="
           make "${MAKE_ARGS[@]}" "$DEVICE_DEFCONFIG"
           make "${MAKE_ARGS[@]}" olddefconfig
+
+          for o in KALLSYMS_ALL KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+                   KSU_MANUAL_HOOK_AUTO_INITRC_HOOK KSU_MANUAL_HOOK_AUTO_INPUT_HOOK; do
+            grep -qx "CONFIG_${o}=y" out/.config || { echo "::error::CONFIG_${o} mati"; exit 1; }
+          done
 
           echo "=== Verifikasi config penting (strict) ==="
           grep -E "CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_TRACEPOINT_HOOK=|CONFIG_ATH9K_HTC=|CONFIG_LOCALVERSION=|CONFIG_OVERLAY_FS=" out/.config || true
@@ -764,79 +507,39 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules/system/lib/modules/placeholder
-
           cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
           if [ -f kernel/out/arch/arm64/boot/dtbo.img ]; then
             cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/
-          else
-            echo "dtbo.img tidak dihasilkan oleh tree ini, lanjut hanya dengan Image.gz-dtb."
           fi
-
           mkdir -p AnyKernel3/modules/system/lib/modules
           find kernel/out -name "*.ko" -exec cp {} AnyKernel3/modules/system/lib/modules/ \; || true
-          ls -lh AnyKernel3/modules/system/lib/modules/ || true
 
-          python3 - << 'PY'
-          import re
-          from pathlib import Path
+          cat > AnyKernel3/anykernel.sh << 'AK'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+          properties() { '
+          kernel.string=Jawirprek Kernel 4.9 | BakaSU + NetHunter
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=akatsuki
+          device.name2=SOV39
+          device.name3=H8416
+          device.name4=H9436
+          device.name5=H9493
+          '; }
+          BLOCK=auto;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          AK
 
-          p = Path("AnyKernel3/anykernel.sh")
-          txt = p.read_text(errors="ignore")
-
-          repls = {
-              "kernel.string=": "kernel.string=Jawirprek Kernel 4.9 | BakaSU + NetHunter (akatsuki / SOV39)",
-              "do.devicecheck=": "do.devicecheck=1",
-              "device.name1=": "device.name1=akatsuki",
-              "device.name2=": "device.name2=SOV39",
-              "device.name3=": "device.name3=H8416",
-              "device.name4=": "device.name4=H9436",
-              "device.name5=": "device.name5=H9493",
-          }
-          for key, val in repls.items():
-              txt = re.sub(rf"^{re.escape(key)}.*$", val, txt, flags=re.MULTILINE)
-
-          if re.search(r"^do\.modules=", txt, flags=re.MULTILINE):
-              txt = re.sub(r"^do\.modules=.*$", "do.modules=0", txt, flags=re.MULTILINE)
-          else:
-              txt = re.sub(r"^(do\.devicecheck=.*)$", r"\1\ndo.modules=0", txt, flags=re.MULTILINE)
-
-          block_lines = [
-              "# ---- Catatan penting ----",
-              "# do.modules=0 sengaja dibiarkan mati karena /system di Android 13 read-only.",
-              "# File .ko tetap disertakan di dalam ZIP pada folder modules/ (load manual via insmod",
-              "# atau sebagai modul KernelSU).",
-              "# dtbo.img TIDAK otomatis di-flash oleh template AnyKernel3 default;",
-              "#   flash manual bila perlu: fastboot flash dtbo dtbo.img",
-              "# Fallback jika deteksi slot otomatis gagal saat sideload:",
-              "#   1) Cek dulu slot aktif: adb shell getprop ro.boot.slot_suffix",
-              "#   2) Jika hasilnya _a: BLOCK=/dev/block/bootdevice/by-name/boot_a; IS_SLOT_DEVICE=0;",
-              "#   3) Jika hasilnya _b: BLOCK=/dev/block/bootdevice/by-name/boot_b; IS_SLOT_DEVICE=0;",
-              "# -------------------------",
-              "BLOCK=auto;",
-              "IS_SLOT_DEVICE=1;",
-          ]
-          block_and_comment = "\n".join(block_lines)
-
-          if re.search(r"^BLOCK=", txt, flags=re.MULTILINE):
-              txt = re.sub(r"^BLOCK=.*$", block_and_comment, txt, flags=re.MULTILINE)
-          else:
-              txt = block_and_comment + "\n" + txt
-
-          seen = False
-          new_lines = []
-          for line in txt.splitlines():
-              if line.strip().startswith("IS_SLOT_DEVICE="):
-                  if not seen:
-                      new_lines.append("IS_SLOT_DEVICE=1;")
-                      seen = True
-                  continue
-              new_lines.append(line)
-          txt = "\n".join(new_lines) + "\n"
-
-          p.write_text(txt)
-          print("anykernel.sh updated")
-          PY
-
+          bash -n AnyKernel3/anykernel.sh
           cd AnyKernel3
           zip -r9 "../${ZIP_NAME}" . -x '*.git*' 'README.md' '*placeholder'
           cd ..
