@@ -374,6 +374,70 @@ jobs:
               print("PATCHED: fq menjadi qdisc default")
           PY
 
+      - name: Fix linker vdso32 (pakai arm-linux-gnueabi-ld, bukan clang/bin/ld)
+        working-directory: kernel
+        run: |
+          ARM32_LD=$(command -v arm-linux-gnueabi-ld || true)
+          if [ -z "$ARM32_LD" ] || [ ! -x "$ARM32_LD" ]; then
+            echo "::error::arm-linux-gnueabi-ld tidak ditemukan"
+            exit 1
+          fi
+          echo "ARM32_LD: $ARM32_LD"
+          ls -la "${GITHUB_WORKSPACE}/clang/bin/ld"* 2>/dev/null || true
+
+          ARM32_LD="$ARM32_LD" python3 - << 'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          arm32_ld = os.environ["ARM32_LD"]
+          p = Path("arch/arm64/kernel/vdso32/Makefile")
+          if not p.exists():
+              sys.exit("::error::arch/arm64/kernel/vdso32/Makefile tidak ditemukan")
+
+          txt = p.read_text(errors="surrogateescape")
+          if "--ld-path=" in txt:
+              print("vdso32/Makefile sudah memuat --ld-path=; skip.")
+              sys.exit(0)
+
+          lines = txt.splitlines(keepends=True)
+
+          cmd_names = []
+          for ln in lines:
+              m = re.match(r"^\s*quiet_cmd_(\w+)\s*[:?]?=.*\bVDSOL32\b", ln)
+              if m:
+                  cmd_names.append(m.group(1))
+
+          if not cmd_names:
+              print("=== Isi arch/arm64/kernel/vdso32/Makefile (baris 1-160) ===")
+              for i, ln in enumerate(lines[:160], 1):
+                  print(f"{i:4d}: {ln}", end="")
+              sys.exit("::error::Baris quiet_cmd_* = VDSOL32 tidak ditemukan")
+
+          patched = 0
+          for i, ln in enumerate(lines):
+              for name in cmd_names:
+                  m = re.match(
+                      r"^(\s*cmd_" + re.escape(name) + r"\s*[:?]?=\s*)"
+                      r"(\$\([A-Za-z0-9_]+\)|clang\S*)(\s|$)",
+                      ln,
+                  )
+                  if m:
+                      print(f"SEBELUM ({i+1}): {ln}", end="")
+                      lines[i] = f"{m.group(1)}{m.group(2)} --ld-path={arm32_ld}{m.group(3)}{ln[m.end():]}"
+                      print(f"SESUDAH ({i+1}): {lines[i]}", end="")
+                      patched += 1
+
+          if patched == 0:
+              print("=== Baris terkait VDSOL32 ===")
+              for i, ln in enumerate(lines, 1):
+                  if any(n in ln for n in cmd_names) or "VDSOL32" in ln:
+                      print(f"{i:4d}: {ln}", end="")
+              sys.exit("::error::Pola cmd_* untuk VDSOL32 tidak cocok")
+
+          p.write_text("".join(lines), errors="surrogateescape")
+          print(f"PATCHED: {patched} baris di {p}")
+          PY
+
       - name: Suntikkan konfigurasi BakaSU, Kali NetHunter & Tweak Efisiensi
         working-directory: kernel
         run: |
